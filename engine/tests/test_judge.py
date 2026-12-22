@@ -49,6 +49,7 @@ def gate(provider, user=False):
     g = WireGate.__new__(WireGate)
     g.held, g.redirect, g.redirects, g.judge_provider = set(), "", 0, provider
     g.s = SimpleNamespace(
+        learned=lambda: None,
         request=request,
         label=label,
         state={},

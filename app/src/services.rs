@@ -67,6 +67,11 @@ impl Config {
             cmd.env("FREEFALL_CODEX_BIN", bin);
             exported.push_str(":FREEFALL_CODEX_BIN/u");
         }
+        if service == "brain" {
+            cmd.env("SKYAGENT_LEARNED", crate::learned_file()?);
+            // "/p" turns the Windows path into its WSL one.
+            exported.push_str(":SKYAGENT_LEARNED/p");
+        }
         cmd.env("WSLENV", exported.trim_start_matches(':'))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

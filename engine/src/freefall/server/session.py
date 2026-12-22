@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -16,6 +17,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from .. import learned
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -1102,6 +1104,9 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        store = self.learned() if user and key is None and provider is None else None
+        if store is not None and (lesson := learned.match(text)):
+            return self.start_lesson(text, store, *lesson)
         routine = None
         if user and key is None and provider is None:
             routine = routines.match(self.routines, text)
@@ -1139,6 +1144,11 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
             self.user_tasks.add(t.id)
+        if store is not None:
+            hints = store.hints(text)
+            b.hints.extend(hints)
+            b.private_hints.extend(hints)
+            learned.LAST = learned.Last(t.title, "stopped")
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
@@ -1146,6 +1156,43 @@ class Session:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    def learned(self):
+        """What the user taught SkyAgent (learned.py), only in the app's own session."""
+        path = os.environ.get("SKYAGENT_LEARNED")
+        return learned.Learned(path) if path and self.owner else None
+
+    def start_lesson(self, text, store, kind, value):
+        t = self.tasks.add(text, activate=True)
+        self.user_tasks.add(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.learn(t, store, kind, value))
+        return self.describe(t)
+
+    async def learn(self, t, store, kind, value):
+        """Save a correction or a skill; nothing on the PC is touched."""
+        provider = None
+        try:
+            if kind == "skill":
+                said = store.save_skill(value, learned.LAST)
+            else:
+                await self.label("Thinking")
+                provider = get_provider(self.cfg.provider, self.cfg)
+                provider.answer_only = True
+                said = await store.save_rule(provider, value, learned.LAST)
+            await self.emit("say", text=said)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
+        except ValueError as exc:  # an unreadable file is one too
+            self.stopped.add(t.id)
+            await self.emit("error", code="learn", message=str(exc))
+        except Exception as exc:
+            await self.task_crashed(t, exc)
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks(t.id)
+        await self.label("Listening")
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1262,6 +1309,8 @@ class Session:
                         else f"not finished ({result.status})"
                     )
                 self.remember(t, outcome)
+                if t.id in self.user_tasks and self.learned() is not None:
+                    learned.LAST = learned.Last(t.title, result.status, learned.steps_from(b.confirmed))
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):

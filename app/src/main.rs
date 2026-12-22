@@ -130,6 +130,27 @@ fn data_dir() -> R<std::path::PathBuf> {
     Ok(dir)
 }
 
+/// Rules and skills, written by the brain (learned.py) and edited in Notepad.
+fn learned_file() -> R<std::path::PathBuf> {
+    Ok(data_dir()?.join("learned.txt"))
+}
+
+fn show_learned() -> R<()> {
+    let path = learned_file()?;
+    if !path.exists() {
+        std::fs::write(
+            &path,
+            "# Nothing learned yet.\r\n# After a task, type for example:\r\n#   wrong, \"myself\" means Saved Messages in Telegram\r\n#   remember: always use the Edge that is open\r\n#   save this as \"morning report\"\r\n",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// How long a risky step waits for an answer. No answer means no.
 const ASK_MS: usize = 45_000;
 
@@ -419,6 +440,7 @@ fn main() {
             show(app.handle());
             let menu = MenuBuilder::new(app)
                 .text("show", "Open SkyAgent")
+                .text("learned", "What I learned")
                 .text("off", "Turn off control of this PC")
                 .separator()
                 .text("quit", "Quit")
@@ -430,6 +452,9 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show(app),
+                    "learned" => {
+                        let _ = show_learned();
+                    }
                     "off" => {
                         stop();
                         if let Ok(dir) = data_dir() {

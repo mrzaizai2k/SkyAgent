@@ -214,6 +214,7 @@ class WireGate(SafetyGate):
             step=step,
             reason=verdict.reason,
             frame=s.ring.newest(),
+            taught=store.rules_text() if (store := s.learned()) else "",
         )
 
     async def ask(self, cmd, verdict):
