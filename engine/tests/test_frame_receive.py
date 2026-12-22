@@ -48,6 +48,22 @@ def test_heartbeat_reuses_only_the_jpeg(session):
     assert (session.ring.changes, session.ring.last_changed_t) == (1, 10.0)
 
 
+def test_owner_repeat_is_fresh_without_copying_metadata(session):
+    session.media(packet(1, encode_jpeg(Image.new("RGB", (32, 32)))))
+    first = session.ring.newest()
+    first.meta["foreground"] = [1, [0, 0, 32, 32]]
+    with pytest.raises(ValueError):
+        session.media(packet(2, b""))
+    session.local = False
+    session.mode, session.capture_mode, session.owner = "drive", "screen", True
+    session.capabilities = {"ax.elements"}
+    session.media(packet(2, b""))
+    fresh = asyncio.run(session.ring.wait_for(lambda f: f.seq > 1, 0))
+    assert fresh.jpeg is first.jpeg and not fresh.changed and "foreground" not in fresh.meta
+    with pytest.raises(ValueError):
+        session.media(packet(4, b""))
+
+
 def test_only_consecutive_exact_matches_reuse_validation(session):
     jpeg = encode_jpeg(Image.new("RGB", (32, 32)))
     # A different JPEG comment can leave both the length and pixels unchanged.

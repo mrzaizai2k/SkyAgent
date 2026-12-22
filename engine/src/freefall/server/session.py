@@ -560,6 +560,13 @@ class Session:
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
+        if not payload:
+            # Header-only heartbeat from an owner client comparing raw pixels.
+            last = self.ring.newest()
+            if (not self.screen_drive or last is None or seq != last.seq + 1
+                    or self.frame_hold(last) is not None or previous is None or last.jpeg is not previous[0]):
+                raise ValueError("invalid screen repeat")
+            payload = last.jpeg
         if previous is not None and payload == previous[0]:
             payload, w, h = previous
         else:
@@ -998,6 +1005,7 @@ class Session:
         pointer = get_pointer(self.cfg.pointer, self.cfg)
         if pointer and self.screen_drive:
             pointer.foreground_only = True
+            pointer.activity = self.emit
         return pointer
 
     def brain(self, provider=None, decider=None, planning=False, model=None):

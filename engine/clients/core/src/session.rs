@@ -125,6 +125,25 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+struct PendingTree {
+    front: Foreground,
+    seq: u32,
+    size: [u32; 2],
+    reply: crate::backend::TreeReply,
+}
+
+#[derive(Default)]
+struct TaskCapture {
+    enabled: bool,
+    pointer: bool,
+    next: Option<Instant>,
+    quiet: u32,
+    dirty: bool,
+    after_action: bool,
+    read: Option<Instant>,
+    pending: Option<PendingTree>,
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -135,6 +154,7 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     fronts: VecDeque<(u32, Option<Foreground>)>,
+    capture: TaskCapture,
     generation: u32,
     verified_owner: bool,
     guard: FrameGuard,
@@ -177,6 +197,7 @@ impl<T: Transport> Client<T> {
             seq: 0,
             frames: VecDeque::new(),
             fronts: VecDeque::new(),
+            capture: TaskCapture::default(),
             generation: 0,
             verified_owner: false,
             guard,
@@ -318,6 +339,76 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    pub fn enable_task_capture(&mut self) {
+        if self.screen_drive() {
+            self.capture.enabled = true;
+            self.b.capture.enable_repeats();
+        }
+    }
+
+    pub fn tick_capture(&mut self) -> Result<(), String> {
+        if self.capture.next.is_some_and(|due| Instant::now() >= due) && !self.capture_once()? {
+            return Err("Capture lost".into());
+        }
+        let Some(job) = self.capture.pending.take() else {
+            return Ok(());
+        };
+        let tree = match job.reply.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.capture.pending = Some(job);
+                return Ok(());
+            }
+            Ok(Ok(tree)) if self.b.ax.foreground() == Some(job.front) => tree,
+            _ => {
+                self.capture.read = None;
+                return Ok(());
+            }
+        };
+        let rows = privacy::element_table(&tree, job.front.owner, job.size);
+        // Only identical intervening frames in the same foreground survive.
+        for seq in job.seq..=self.seq {
+            self.send_table(seq, job.size, rows.clone())?;
+        }
+        Ok(())
+    }
+
+    fn observe_front(&mut self, front: Option<Foreground>, mapping: Mapping, changed: bool) -> Result<(), String> {
+        let state = &mut self.capture;
+        let switched = self.seq == self.generation;
+        if changed || switched {
+            if state.pending.take().is_some() {
+                state.after_action = true;
+            }
+            state.dirty = true;
+            self.last_table = None;
+        }
+        let Some(f) = front else { return Ok(()) };
+        if !state.pointer
+            && state.pending.is_none()
+            && (switched
+                || state.read.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                || (state.after_action && !changed))
+        {
+            if let Some(reply) = self.b.ax.request_tree(f, mapping) {
+                state.pending = Some(PendingTree {
+                    front: f,
+                    seq: self.seq,
+                    size: mapping.frame,
+                    reply,
+                });
+                state.read = Some(Instant::now());
+                state.dirty = false;
+                state.after_action = false;
+            }
+        } else if state.pending.is_none()
+            && !state.dirty
+            && let Some(rows) = self.last_table.as_ref()
+        {
+            self.send_table(self.seq, mapping.frame, (rows.0.clone(), false))?;
+        }
+        Ok(())
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -340,6 +431,7 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let front = self.screen_drive().then(|| self.b.ax.foreground()).flatten();
+        let start = Instant::now();
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
@@ -347,6 +439,19 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let changed = !frame.jpeg.is_empty();
+        let state = &mut self.capture;
+        state.quiet = if changed || state.pointer {
+            0
+        } else {
+            (state.quiet + 1).min(5)
+        };
+        let delay = if state.enabled {
+            [150, 150, 150, 300, 600, 1000][state.quiet as usize]
+        } else {
+            1000
+        };
+        state.next = Some(start + Duration::from_millis(delay));
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -406,6 +511,9 @@ impl<T: Transport> Client<T> {
                 region: plan.region,
                 frame: size,
             };
+            if self.capture.enabled {
+                return self.observe_front(front, mapping, changed).map(|_| true);
+            }
             let rows = front
                 .and_then(|f| {
                     let tree = self.b.ax.front_tree(f, mapping, false).ok()?;
@@ -534,6 +642,15 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::Other(kind)
+                if self.capture.enabled && matches!(kind.as_str(), "pointer.start" | "pointer.end") =>
+            {
+                self.capture.pointer = kind == "pointer.start";
+                self.capture.pending = None;
+                self.capture.dirty = true;
+                self.capture.after_action = true;
+                self.capture.next = Some(Instant::now());
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -562,8 +679,23 @@ impl<T: Transport> Client<T> {
                 // A takeover during the UIA re-read already NACKed this command.
                 break;
             }
+            let observe = result.ok && self.capture.enabled;
             self.finished.push(result);
             self.queue.pop_front();
+            if observe {
+                self.send_results()?;
+                self.capture.pending = None;
+                self.capture.dirty = true;
+                self.capture.after_action = true;
+                self.capture.quiet = 0;
+                std::thread::sleep(Duration::from_millis(32));
+                if self.poll_user()? != Decision::Ignore {
+                    break;
+                }
+                if !self.capture_once()? {
+                    return Err("Capture lost".into());
+                }
+            }
         }
         self.send_results()
     }
