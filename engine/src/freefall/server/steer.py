@@ -114,8 +114,14 @@ class Steering:
         if after is not None and (f is None or f.t <= after):
             f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
         table = None
-        if self.elements is not None and f is not None:
-            table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.5)
+        end = self.clock.now() + 1.0
+        while self.elements is not None and f is not None and table is None:
+            # Names are read once the screen rests, so they may belong to a
+            # newer picture than the one we started from.
+            f = self.ring.newest() or f
+            table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.15)
+            if self.clock.now() >= end or self._stopping():
+                break
         return f, table
 
     def _log_check(self, text: str) -> None:
