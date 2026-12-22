@@ -1,0 +1,2 @@
+{"productName":"SkyAgent","identifier":"local.skyagent.desktop","build":{"frontendDist":"ui"},"app":{"withGlobalTauri":true,"windows":[{"title":"SkyAgent","width":420,"height":530,"alwaysOnTop":true,"resizable":false,"minimizable":false,"maximizable":false,"devtools":false,"dataDirectory":"C:\\code\\SkyAgent\\.tmp\\webview"}]}}
+

@@ -1,0 +1,7 @@
+.cargo-local/
+.tmp/
+build/
+vendor-src/
+*.log
+__pycache__/
+gen/
