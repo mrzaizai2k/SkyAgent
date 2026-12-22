@@ -3,6 +3,7 @@
 import base64
 import math
 import os
+import re
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -20,6 +21,7 @@ from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..safety.judge import ALWAYS_ASK, judge
 from ..tasks.routines import Recording
+from .steer import STEER_VERBS, Steering
 
 
 def target(cmd, frame):
@@ -208,7 +210,7 @@ class WireGate(SafetyGate):
         if seen is not None:
             await s.ring.wait_for(lambda f: f.seq > seen.seq, 2)
         task = s.tasks.get(s.current) if s.current else None
-        return await judge(
+        judged = await judge(
             self.judge_provider,
             task=task.title if task else "",
             step=step,
@@ -216,6 +218,9 @@ class WireGate(SafetyGate):
             frame=s.ring.newest(),
             taught=store.rules_text() if (store := s.learned()) else "",
         )
+        if telemetry := getattr(s, "telemetry", None):
+            telemetry.event("check", text=f"safety: {step} -> {judged.verdict}: {judged.say} (why: {verdict.reason})")
+        return judged
 
     async def ask(self, cmd, verdict):
         s = self.s
@@ -235,7 +240,9 @@ class WireGate(SafetyGate):
             if await self.focus_ok(cmd, verdict):
                 await s.label("Working")
                 return True
-            if not ALWAYS_ASK.search(verdict.reason):
+            # A chat, file or text that merely mentions "delete" is not a
+            # Delete button: the model looks at those instead.
+            if CONTENT_TARGET.match(target) or not ALWAYS_ASK.search(verdict.reason):
                 looked = await self.look(cmd, what + held, verdict)
                 if looked.verdict == "ok":
                     await s.label("Working")
@@ -245,6 +252,13 @@ class WireGate(SafetyGate):
                     self.redirect = looked.say or "it would act in the wrong place"
                     await s.label("Working")
                     return False
+                if looked.verdict == "unsure" and cmd.verb in ("click", "double") and not target:
+                    # Never "allow click 1000 532?": nobody can answer that.
+                    if self.redirects < MAX_REDIRECTS:
+                        self.redirects += 1
+                        self.redirect = 'it is unclear what is at that position. Use tap "name" instead.'
+                        await s.label("Working")
+                        return False
                 say = looked.say
         approved = await s.request(
             key,
@@ -441,6 +455,8 @@ class WireSink(Executor):
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
+# `row "Mom: did you delete it?"`: content with a sentence for a name, not a control.
+CONTENT_TARGET = re.compile(r'(?:row|cell|text|statictext) "(?:\S+\s+){4,}', re.I)
 MAX_REDIRECTS = 2  # wrong places corrected per task before the user is asked
 
 RECOVERY_HINTS = {
@@ -488,7 +504,7 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
-class SessionBrain(Brain):
+class SessionBrain(Steering, Brain):
     recording: Recording | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
@@ -586,11 +602,64 @@ class SessionBrain(Brain):
             self.killswitch.trigger("target missed after two retries")
             return
         self._recoveries += 1
+        if self._recoveries >= 2:
+            self.use_strong("two misses in a row")
         self.feedback.append("Target missed or changed. Check the fresh frame and retry this step.")
         if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
             self.killswitch.trigger("no fresh frame")
 
+    async def _turn(self, turn):
+        self._unchecked = False  # this plan is made from a new look at the screen
+        self._before = None
+        return await super()._turn(turn)
+
+    def _finish_timing(self, timing):
+        super()._finish_timing(timing)
+        x = timing.extra
+        start, end = timing.line_done_t, timing.dispatched_t
+        self._log(
+            "step",
+            command=timing.command,
+            verdict=x.get("skipped") or ("not allowed" if x.get("verdict") == "deny" else "ok"),
+            error=x.get("error"),
+            took=end - start if start is not None and end is not None else None,
+        )
+
+    async def _key_frame(self, cmd, frame):
+        """Keys go to the window in front. After our own action that window may
+        be a new one, so the line is tied to the first picture that shows it;
+        the client refuses it when yet another window comes to the front."""
+        s = self.executor.s
+        if cmd.verb not in ("type", "press") or not self._unchecked or not s.screen_drive:
+            return frame
+        after = self._last_dispatch_t
+        if after is None:
+            return frame
+        if self._loading and self._last_did.startswith("open "):
+            was = frame.meta.get("foreground")
+            f = await self.ring.wait_for(lambda x: x.t > after and x.meta.get("foreground") not in (None, was), 2.5)
+        else:
+            f = await self.ring.wait_for(lambda x: x.t > after and x.meta.get("foreground") is not None, 1.5)
+        return f or self.ring.newest() or frame
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if cmd.verb in STEER_VERBS and not self.refuses(cmd):
+            return await self.steer(cmd, timing, frame, assessment)
+        if cmd.verb == "done" and self.done_too_early():
+            self._not_run(cmd)
+            if assessment:
+                assessment.cancel()
+            timing.extra["verdict"], timing.extra["skipped"] = "allow", "not accepted yet"
+            self._finish_timing(timing)
+            self._log("check", text="done refused: nobody has looked at the screen since the last action")
+            self.feedback.append(
+                "done was not accepted: you acted after that screenshot was taken. Look at this new one. "
+                "If the result is visible in the right place, reply with done alone; otherwise continue."
+            )
+            return
+        if cmd.verb in MUTATING:
+            frame = await self._key_frame(cmd, frame)
+            await self.remember_screen()
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -676,6 +745,7 @@ class SessionBrain(Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            self.note_ran(cmd)
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:

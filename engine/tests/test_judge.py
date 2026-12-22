@@ -9,6 +9,7 @@ import pytest
 from freefall.safety.gate import Verdict
 from freefall.safety.judge import ALWAYS_ASK, judge, read
 from freefall.server import dispatch
+from freefall.commands import parse_line
 from freefall.server.dispatch import MAX_REDIRECTS, WireGate
 
 
@@ -115,7 +116,10 @@ async def test_a_slow_or_broken_answer_goes_to_the_user():
     for raw in ("", "ok", '{"verdict":"yes"}', '{"verdict":["ok"]}', '[{"verdict"'):
         assert read(raw).verdict == "unsure"
     g, asked = gate(Says("nonsense"))
-    assert await g.ask(CLICK, RISK) is False and len(asked) == 1
+    assert await g.ask(parse_line("press return"), RISK) is False and len(asked) == 1
+    # Nobody can answer "allow click 1000 532?": the planner names its target instead.
+    g, asked = gate(Says("nonsense"))
+    assert await g.ask(CLICK, RISK) is False and asked == [] and "tap" in g.redirect
 
 
 def test_an_ok_that_deletes_still_asks():

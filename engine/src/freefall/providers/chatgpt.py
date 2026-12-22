@@ -84,6 +84,13 @@ TOOL_PREAMBLE = (
     "then end your turn. Do not write the commands as chat text and do not use any other tool.\n\n"
 )
 
+# With lines as text there is no tool: each line runs as soon as it is written,
+# instead of when the whole tool call has arrived.
+TEXT_PREAMBLE = (
+    "Reply with this turn's command lines as plain text, one command per line, first command first. "
+    "Each line runs the moment you finish it. No prose, no code fences, no numbering, no tools.\n\n"
+)
+
 # Codex features turned off for the Freefall process, when this Codex version
 # has them (an unknown `--disable` name makes Codex refuse to start).
 DISABLE_FEATURES = (
@@ -767,6 +774,9 @@ class ChatGPTProvider:
         # Set for a question answered in text (safety/judge.py): no command
         # tool and no instructions about it.
         self.answer_only = False
+        # The planner's lines as streamed text instead of one tool call.
+        self.text_lines = os.environ.get("SKYAGENT_STREAM") == "1"
+        self.service_tier = ""  # "priority": Codex's Fast option
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:
@@ -797,7 +807,7 @@ class ChatGPTProvider:
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": True,
-            "dynamicTools": [] if self.answer_only else [TOOL_SPEC],
+            "dynamicTools": [] if self.answer_only or self.text_lines else [TOOL_SPEC],
             "config": {"web_search": "disabled"},
             "serviceName": "freefall",
         }
@@ -805,6 +815,8 @@ class ChatGPTProvider:
             p["cwd"] = self.workdir
         if self.model:
             p["model"] = self.model
+        if self.service_tier:
+            p["serviceTier"] = self.service_tier
         return p
 
     async def stream(
@@ -820,6 +832,8 @@ class ChatGPTProvider:
         instructions, items = build_input(messages, images)
         if self.answer_only:
             instructions = instructions.removeprefix(TOOL_PREAMBLE)
+        elif self.text_lines:
+            instructions = TEXT_PREAMBLE + instructions.removeprefix(TOOL_PREAMBLE)
         started = await client.request("thread/start", self._thread_params(instructions))
         thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
         if not thread_id:
@@ -837,6 +851,10 @@ class ChatGPTProvider:
         calls_seen: set[str] = set()
         attempt = 0
         attempt_len = 0
+        # Streamed text: the messages Codex has finished, and the one it is
+        # writing. A retry writes only the unfinished one again.
+        live = self.text_lines and not self.answer_only
+        finished_text, item_text, item_id = "", "", None
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -901,7 +919,31 @@ class ChatGPTProvider:
                             f"Codex started a {kind} step, which Freefall does not allow; the step was stopped"
                         )
                 elif method == "item/agentMessage/delta":
-                    text.append(str(params.get("delta") or ""))
+                    delta = str(params.get("delta") or "")
+                    if not live:
+                        text.append(delta)
+                    elif delta:
+                        self.timing.mark_token()
+                        if item_id is not None and params.get("itemId") != item_id:
+                            # Two messages are two sets of lines.
+                            finished_text += item_text + "\n"
+                            item_text = ""
+                            yield Delta("\n", len(finished_text) - 1, attempt)
+                        item_id = params.get("itemId")
+                        yield Delta(delta, len(finished_text) + len(item_text), attempt)
+                        item_text += delta
+                elif live and method == "item/completed" and (params.get("item") or {}).get("type") == "agentMessage":
+                    # A message can come whole, without deltas.
+                    whole = str((params.get("item") or {}).get("text") or "")
+                    if (params.get("item") or {}).get("id") not in (None, item_id):
+                        finished_text += item_text + ("\n" if item_text else "")
+                        if item_text:
+                            yield Delta("\n", len(finished_text) - 1, attempt)
+                        item_text, item_id = "", (params.get("item") or {}).get("id")
+                    if whole.startswith(item_text) and len(whole) > len(item_text):
+                        self.timing.mark_token()
+                        yield Delta(whole[len(item_text) :], len(finished_text) + len(item_text), attempt)
+                        item_text = whole
                 elif method == "thread/tokenUsage/updated":
                     last = (params.get("tokenUsage") or {}).get("last") or {}
                     self.timing.input_tokens = last.get("inputTokens", self.timing.input_tokens)
@@ -918,6 +960,13 @@ class ChatGPTProvider:
                     # deliberate second "press tab" still runs; a call
                     # delivered twice is caught by its callId above.
                     text = []
+                    if live and item_text:
+                        # The unfinished message starts over. StreamGuard drops
+                        # what already ran and stops the turn if it differs.
+                        attempt += 1
+                        item_text, item_id = "", None
+                        if finished_text:
+                            yield Delta(finished_text, 0, attempt)
                 elif method == "turn/completed":
                     finished = True
                     t = params.get("turn") or {}

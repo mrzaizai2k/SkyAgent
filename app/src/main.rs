@@ -319,6 +319,9 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
             {
                 return Err(format!("Not allowed: {}", r.summary));
             }
+            Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Changing plan" | "Thinking harder") => {
+                notify(format!("note|{}…", l.label))?
+            }
             Some(BrainEvent::Say(s)) => notify(format!("say|{}", s.text))?,
             Some(BrainEvent::Error(e)) => return Err(e.message),
             _ => {}

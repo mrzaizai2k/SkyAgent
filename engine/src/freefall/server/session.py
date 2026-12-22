@@ -43,6 +43,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
+from .steer import FAST_HINT, STEER_PROMPT
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
 
@@ -388,7 +389,11 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
-        if getattr(cfg, "log_sessions", False):
+        if os.environ.get("SKYAGENT_LOGS"):
+            from ..tasklog import TaskLog
+
+            self.telemetry = TaskLog(os.environ["SKYAGENT_LOGS"])
+        elif getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
@@ -1046,6 +1051,14 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if planning and not guide and model is None and self.platform == "windows" and self.screen_drive:
+            b.steering = True
+            b.hints.append(STEER_PROMPT)
+            strong = os.environ.get("SKYAGENT_STRONG")
+            if strong and strong != b.provider.name:
+                b.strong = get_provider(strong, cfg)
+                b.strong.effort = "medium"
+                b.hints.append(FAST_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1151,6 +1164,7 @@ class Session:
             self.mode = previous
             raise
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        self.log_task(t, b.provider.name)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         if user:
@@ -1172,6 +1186,10 @@ class Session:
         """What the user taught SkyAgent (learned.py), only in the app's own session."""
         path = os.environ.get("SKYAGENT_LEARNED")
         return learned.Learned(path) if path and self.owner else None
+
+    def log_task(self, t, model):
+        if begin := getattr(self.telemetry, "begin", None):
+            begin(t.title, model)
 
     def start_lesson(self, text, store, kind, value):
         t = self.tasks.add(text, activate=True)
@@ -1392,6 +1410,7 @@ class Session:
         t = self.tasks.add(text, activate=True)
         if user:
             self.user_tasks.add(t.id)
+        self.log_task(t, "none")
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)

@@ -43,6 +43,7 @@ $("form").onsubmit=async e=>{
  updates.onmessage=text=>{
   const i=text.indexOf("|"), kind=text.slice(0,i), body=text.slice(i+1);
   if(kind==="say"){said=body;$("step").textContent=body;return}
+  if(kind==="note"){$("step").textContent=body;return}
   last=plain(body.slice(2));
   $("step").textContent=body[0]==="×"?"Trying again…":last;
  };

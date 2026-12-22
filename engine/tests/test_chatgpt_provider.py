@@ -885,3 +885,53 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+def _streaming(turn):
+    from freefall.brain.stream_guard import StreamGuard
+
+    async def consume(p):
+        p.text_lines = True
+        guard = StreamGuard()
+        got = [guard.feed(c) async for c in p.stream(MSGS, images=[FRAME])]
+        return [c for c in got if c], guard
+
+    return run_memory(turn, consume)
+
+
+def test_streamed_text_arrives_before_the_turn_ends_and_uses_no_tool():
+    first = asyncio.Event()
+
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta='open "Edge"\npre'))
+        first.set()
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="ss ctrl+l\n"))
+        await t.from_codex.put(
+            note("item/completed", item={"id": "a", "type": "agentMessage", "text": 'open "Edge"\npress ctrl+l\n'})
+        )
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    (chunks, _), t = _streaming(turn)
+    assert chunks == ['open "Edge"\npre', "ss ctrl+l\n"]
+    start = next(m for m in t.sent if m.get("method") == "thread/start")["params"]
+    assert start["dynamicTools"] == [] and "freefall_commands" not in start["baseInstructions"]
+
+
+def test_a_retried_reply_never_repeats_a_streamed_line():
+    async def turn(t):
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="a", delta="click 10 20\ncl"))
+        await t.from_codex.put(note("error", error={"message": "reconnecting"}, willRetry=True))
+        await t.from_codex.put(note("item/agentMessage/delta", itemId="b", delta="click 10 20\nclick 30 40\n"))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    (chunks, guard), _ = _streaming(turn)
+    assert "".join(chunks) == "click 10 20\nclick 30 40\n" and guard.diverged is None
+
+
+def test_a_message_without_deltas_still_arrives():
+    async def turn(t):
+        await t.from_codex.put(note("item/completed", item={"id": "a", "type": "agentMessage", "text": "press tab"}))
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    (chunks, _), _ = _streaming(turn)
+    assert "".join(chunks).strip() == "press tab"
