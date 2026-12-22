@@ -145,12 +145,13 @@ _WINDOWS_OPEN_LINES = """- To open an app, folder, web page or Settings page, al
 - If the app is already open, open "Name" brings its window forward: never start a second one unless the user asks for a new window (open "new Edge window").
 - To open a web page in a browser the user named, write the browser and the address: open "Edge https://www.facebook.com".
 - Before you type a message, read the name at the top of the open chat. If it is not exactly who the user named, search for that name first. "Myself" is the user's own chat: Saved Messages in Telegram, My Documents or Cloud của tôi in Zalo; never a group.
-- Send in its own turn, after a screenshot shows the right chat name and the right text. Write done only when the latest screenshot shows the result in the right place.
+- Before you type a message, write expect with that chat's name; then type and send in the same reply, with an expect after it that shows the message sent. Write done only when the result is seen in the right place.
 - Use ctrl+l"""
 WINDOWS_OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Notepad", open "Downloads")\n'
     'open "Settings > background"   (open that Windows Settings page)\n'
     'open "https://example.com"     (open a web page in the browser)\n'
+    'open "D:\\\\Photos"            (open an existing folder on this PC, by its full path)\n'
 )
 
 # Background mode acts inside one app at a time without the user's focus or

@@ -14,6 +14,15 @@ REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
 
 
+FOLDER = re.compile(r"[A-Za-z]:(\\[^\\/:*?\"<>|]+)*\\?")
+
+
+def is_folder_path(name: str) -> bool:
+    """A plain path on a drive letter. The Windows client opens it only when
+    it is an existing folder on a local drive, never a file or a program."""
+    return bool(FOLDER.fullmatch(name)) and name.isprintable() and ".." not in name and ".{" not in name
+
+
 def instant_link(name: str) -> str | None:
     """Recognize explicit schemes even when invalid, so the planner never retries them.
 
@@ -37,7 +46,7 @@ def instant_link(name: str) -> str | None:
 def link_error(name: str) -> str | None:
     """Plain app and folder names are resolved by the client as before."""
     name = name.strip()
-    if not SCHEME.match(name):
+    if not SCHEME.match(name) or is_folder_path(name):
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:
         return REFUSED

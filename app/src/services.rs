@@ -174,6 +174,22 @@ impl Services {
         self.state.lock().unwrap().clone()
     }
 
+    /// The bar opened: the brain gets its planner ready. Nothing on the
+    /// screen is read or sent.
+    pub fn wake(&self) {
+        if let Ok(token) = self.token() {
+            thread::spawn(move || {
+                let mut config = ClientConfig::new(freefall_windows::CLIENT_NAME);
+                config.owner_token = Some(token);
+                let ws = WsTransport::connect(crate::BRAIN_URL, D::from_secs(2))?;
+                let mut client = Client::new(config, ws, fakes::backends(None).0);
+                client.start(D::from_secs(2))?;
+                thread::sleep(D::from_millis(500)); // leaving at once would cancel it
+                Ok::<(), String>(())
+            });
+        }
+    }
+
     pub fn shutdown(&self) {
         self.closing.store(true, SeqCst);
         if let Some(worker) = self.worker.lock().unwrap().take() {

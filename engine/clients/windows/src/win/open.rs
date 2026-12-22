@@ -1,7 +1,8 @@
 //! `open "Name"`: apps from the Start menu's own list, a few known folders,
 //! named Settings pages and web links. Only names from these lists are ever
-//! launched: never a path, a command or arguments.
+//! launched, or an existing local folder: never a file, a command or arguments.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
@@ -11,6 +12,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,6 +61,26 @@ const FOLDERS: &[(&str, &str)] = &[
     ("videos", "shell:My Video"),
 ];
 
+/// An existing folder by its full path on a drive of this PC. Never a file, a
+/// program, a network share or one of the shell's special folders.
+fn local_folder(name: &str) -> Option<String> {
+    let b = name.as_bytes();
+    let plain = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && &b[1..3] == b":\\"
+        && !name[2..].contains(['/', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.contains("..")
+        && !name.contains(".{")
+        && !name.chars().any(char::is_control);
+    if !plain {
+        return None;
+    }
+    // SAFETY: a read-only query on a drive root.
+    let kind = unsafe { GetDriveTypeW(&HSTRING::from(&name[..3])) };
+    // Removable, fixed, optical or memory drives; a mapped share is remote (4).
+    (matches!(kind, 2 | 3 | 5 | 6) && std::path::Path::new(name).is_dir()).then(|| name.to_string())
+}
+
 /// What a fixed name opens: (kind for `observed.open`, shell target).
 fn fixed(name: &str) -> Option<Result<(&'static str, String), String>> {
     let lower = name.trim().to_lowercase();
@@ -73,7 +95,7 @@ fn fixed(name: &str) -> Option<Result<(&'static str, String), String>> {
         });
     }
     if lower.contains([':', '\\', '/']) {
-        return Some(Err("open_not_found".into()));
+        return Some(local_folder(name.trim()).map(|p| ("folder", p)).ok_or_else(|| "open_not_found".into()));
     }
     FOLDERS
         .iter()
@@ -250,7 +272,37 @@ fn apps() -> windows::core::Result<Vec<(String, String)>> {
     }
 }
 
+/// The app started last, and when. Held while one opens: one at a time.
+static STARTED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// The app a task starts with: "open Telegram and say hi" gives "Telegram".
+/// Browsers are left out, since the page to open is not known yet.
+pub fn first_app(task: &str) -> Option<String> {
+    let task = task.trim();
+    let lower = task.to_lowercase();
+    if lower.len() != task.len() {
+        return None; // the cuts below are made at the same places
+    }
+    let start = ["open ", "mở "].iter().find(|p| lower.starts_with(**p))?.len();
+    let end = [" and ", " then ", ", ", " rồi ", " và "].iter().filter_map(|w| lower[start..].find(w)).min()?;
+    let name = task[start..start + end].trim();
+    let words = name.split_whitespace().count();
+    let low = name.to_lowercase();
+    let page = BROWSERS.iter().any(|(b, _)| *b == low) || [" on ", " in ", " with "].iter().any(|w| low.contains(w));
+    (1..=3).contains(&words).then_some(())?;
+    (!page && fixed(name).is_none() && low != "file explorer").then(|| name.to_string())
+}
+
+/// Opens that app while the planner is still thinking. Only a Start menu app
+/// with exactly that name; anything else is left to the planner.
+pub fn open_early(task: &str) {
+    if let Some(name) = first_app(task) {
+        std::thread::spawn(move || open(&name));
+    }
+}
+
 fn launch(name: &str) -> Result<&'static str, String> {
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     let mut address = None;
     let (kind, target) = if let Some((exe, url)) = in_browser(name) {
         address = Some(HSTRING::from(url));
@@ -261,12 +313,27 @@ fn launch(name: &str) -> Result<&'static str, String> {
         let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
         let new = wants_new(name).and_then(|n| pick(&apps, n));
         let (shown, id) = new.or_else(|| pick(&apps, name)).ok_or("open_not_found")?;
-        if new.is_none()
-            && let Some(h) = running(shown, id)
-            && bring_forward(h)
-        {
-            return Ok("app");
+        if new.is_none() {
+            // Started a moment ago (see `open_early`): its window is still
+            // coming, so wait for it instead of starting the app twice.
+            let recent = started.as_ref().is_some_and(|(i, t)| i == id && t.elapsed() < Duration::from_secs(8));
+            let end = Instant::now() + Duration::from_millis(if recent { 3000 } else { 0 });
+            loop {
+                if let Some(h) = running(shown, id)
+                    && (unsafe { GetForegroundWindow() } == h || bring_forward(h))
+                {
+                    return Ok("app");
+                }
+                if Instant::now() >= end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if recent {
+                return Ok("app");
+            }
         }
+        *started = Some((id.to_string(), Instant::now()));
         ("app", format!("shell:AppsFolder\\{id}"))
     };
     let arguments = address.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr()));
@@ -326,6 +393,15 @@ mod tests {
         assert_eq!(pick(&apps, "chrome"), Some(("Google Chrome", "Chrome")));
         assert_eq!(pick(&apps, "Zalo"), Some(("Zalo", "z")));
         assert_eq!(pick(&apps, "Run"), None);
+        assert_eq!(fixed("C:\\Windows"), Some(Ok(("folder", "C:\\Windows".into()))));
+        for bad in ["C:\\Windows\\..", "\\\\pc\\share", "C:\\no such folder", "C:\\Windows\\explorer.exe", "C:"] {
+            assert!(matches!(fixed(bad), Some(Err(_))), "{bad}");
+        }
+        assert_eq!(first_app("open Telegram and say hi to myself").as_deref(), Some("Telegram"));
+        assert_eq!(first_app("mở Zalo rồi nhắn mẹ").as_deref(), Some("Zalo"));
+        for no in ["open edge and search cats", "open Fsoft folder in D", "open messenger in facebook and say hi", "send hi"] {
+            assert_eq!(first_app(no), None, "{no}");
+        }
         assert_eq!(pick(&apps, "Uninstall Deskflow"), None);
     }
 

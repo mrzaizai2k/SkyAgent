@@ -117,6 +117,11 @@ pub fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// `class_name` for a caller without this crate's window type.
+pub fn window_class(raw: isize) -> String {
+    class_name(hwnd(raw))
+}
+
 /// A window's title (only read to list the windows `--private NAME`
 /// considered when none matched).
 pub fn title(raw: isize) -> String {

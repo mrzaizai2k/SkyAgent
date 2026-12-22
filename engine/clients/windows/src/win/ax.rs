@@ -45,6 +45,11 @@ pub(super) fn foreground() -> Option<Foreground> {
         if h.0.is_null() || super::input::our_window(h) {
             return None;
         }
+        // The taskbar takes over for a moment when a window closes or hides:
+        // its buttons are not the app the task is about.
+        if winlist::is_taskbar(&probe::class_name(h)) {
+            return None;
+        }
         let (pid, root) = probe::owner_of(h);
         if pid == std::process::id() || root == 0 {
             return None;

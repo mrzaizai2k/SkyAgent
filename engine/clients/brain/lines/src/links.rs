@@ -19,6 +19,9 @@ pub const INVALID: &str = "open_invalid_url: check the address and encode spaces
 pub fn link_error(name: &str) -> Option<&'static str> {
     let name = strip(name);
     let colon = scheme_end(name)?;
+    if is_folder_path(name) {
+        return None;
+    }
     let scheme = name[..colon].to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
         return Some(REFUSED);
@@ -31,6 +34,23 @@ pub fn link_error(name: &str) -> Option<&'static str> {
     } else {
         Some(INVALID)
     }
+}
+
+/// `is_folder_path`: a plain path on a drive letter; the client checks that
+/// it is an existing local folder.
+fn is_folder_path(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let rest = &name[2..];
+    let bad = |c: char| matches!(c, '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    (rest.is_empty() || rest.starts_with('\\'))
+        && !rest.contains("\\\\")
+        && !rest.contains(bad)
+        && is_printable(name)
+        && !name.contains("..")
+        && !name.contains(".{")
 }
 
 /// `^[a-zA-Z][a-zA-Z0-9+.-]*:`: the index of the colon.

@@ -79,6 +79,10 @@ pub fn is_shell_window(class: &str) -> bool {
     SHELL_CLASSES.contains(&class)
 }
 
+pub fn is_taskbar(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 

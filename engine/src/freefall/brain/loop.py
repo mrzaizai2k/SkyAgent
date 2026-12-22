@@ -42,6 +42,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..elements import ACTIONABLE
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
@@ -169,6 +170,20 @@ def sends_keys(cmd: Command) -> bool:
     if cmd.verb in ("type", "press", "el_type", "el_press"):
         return True
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
+
+
+_CLICK_NAMED = re.compile(r'^\s*(?:double[- ]?|right[- ]?)?click\s+(?:on\s+)?(?:the\s+)?["“]([^"”]+)["”]', re.I)
+
+
+def other_target(instruction: str, el: dict | None) -> str:
+    """The name under the pointer when the instruction names something else:
+    a button or link that shares no word with it. "" when it may be right."""
+    m = _CLICK_NAMED.match(instruction)
+    if not m or el is None or el.get("role") not in ACTIONABLE:
+        return ""
+    name = str(element_name(el) or "")
+    want, have = (set(re.findall(r"\w+", t.casefold())) for t in (m[1], name))
+    return name if want and have and not want & have else ""
 
 
 @dataclass
@@ -1543,6 +1558,7 @@ class Brain:
             return
         sub_index = 0
         clicked = False
+        instruction = cmd.args["text"]
         guarded = getattr(self.pointer, "foreground_only", False)
 
         async def dispatch(line: str) -> bool:
@@ -1562,6 +1578,15 @@ class Brain:
                 return False
             if guarded:
                 sub.args["foreground_only"] = True
+            if guarded and sub.verb in ("click", "double"):
+                there = self._hit(sub.args["x"], sub.args["y"])
+                if other := other_target(instruction, there):
+                    self.feedback.append(
+                        f"The click was not made: what is there is named {other[:80]!r}. "
+                        "If that is the right one, use its name; otherwise say more exactly where the target is."
+                    )
+                    self._log("check", text=f"Dexter aimed at {other[:80]!r}: not clicked")
+                    return False
             sub_index += 1
             now = self.clock.now()
             t = ActionTiming(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now, now, now, now)
@@ -1584,7 +1609,6 @@ class Brain:
             clicked |= ok and sub.verb in ("click", "double", "drag", "scroll", "hold")
             return ok
 
-        instruction = cmd.args["text"]
         previous = self.timings[-1].extra if self.timings else {}
         misses = previous.get("point_misses", 0)
         if misses >= 2:

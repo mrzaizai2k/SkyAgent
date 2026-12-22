@@ -270,6 +270,8 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
+        if approved is True:
+            s.allowed_t = s.clock.now()
         return approved is True
 
     async def finalize(self, cmd, v):
@@ -353,6 +355,21 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
 
+    async def latest_of(self, frame):
+        """Keys belong to a window, not to one picture of it: the newest
+        picture while the same window is in front. The client compares the
+        window again before it posts. The question to the user covers the
+        window for a moment; the app answers yes only with it back in front."""
+        s = self.s
+        front = frame.meta.get("foreground")
+        asked = getattr(s, "allowed_t", 0.0)
+        if front and asked > frame.t:
+            f = await s.ring.wait_for(lambda x: x.t > asked and x.meta.get("foreground"), 1.0)
+            if f is not None and f.meta["foreground"][1] == front[1]:
+                return f
+        newest = s.ring.newest()
+        return newest if front and newest is not None and newest.meta.get("foreground") == front else frame
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -371,6 +388,8 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
+        if cmd.verb in ("type", "press") and s.screen_drive:
+            frame = await self.latest_of(frame)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
@@ -608,11 +627,6 @@ class SessionBrain(Steering, Brain):
         if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
             self.killswitch.trigger("no fresh frame")
 
-    async def _turn(self, turn):
-        self._unchecked = False  # this plan is made from a new look at the screen
-        self._before = None
-        return await super()._turn(turn)
-
     def _finish_timing(self, timing):
         super()._finish_timing(timing)
         x = timing.extra
@@ -630,8 +644,11 @@ class SessionBrain(Steering, Brain):
         be a new one, so the line is tied to the first picture that shows it;
         the client refuses it when yet another window comes to the front."""
         s = self.executor.s
-        if cmd.verb not in ("type", "press") or not self._unchecked or not s.screen_drive:
+        if cmd.verb not in ("type", "press", "point") or not s.screen_drive:
             return frame
+        if not self._unchecked:
+            # Nothing done since `expect` held: the window it was read from.
+            return self._seen or frame
         after = self._last_dispatch_t
         if after is None:
             return frame
@@ -640,7 +657,10 @@ class SessionBrain(Steering, Brain):
             f = await self.ring.wait_for(lambda x: x.t > after and x.meta.get("foreground") not in (None, was), 2.5)
         else:
             f = await self.ring.wait_for(lambda x: x.t > after and x.meta.get("foreground") is not None, 1.5)
-        return f or self.ring.newest() or frame
+        newest = self.ring.newest()
+        if f is not None and newest is not None and newest.meta.get("foreground") is not None:
+            f = newest
+        return f or newest or frame
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb in STEER_VERBS and not self.refuses(cmd):
@@ -660,12 +680,20 @@ class SessionBrain(Steering, Brain):
         if cmd.verb in MUTATING:
             frame = await self._key_frame(cmd, frame)
             await self.remember_screen()
+        if cmd.verb == "wait" and self.steering and not self._stopping():
+            if assessment:
+                assessment.cancel()
+            return await self._wait(cmd, timing)
+        if cmd.verb == "point" and not self.refuses(cmd):
+            frame = await self._key_frame(cmd, frame)
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
             # Guide mode refuses acting lines before they get a command id.
             await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
-            if cmd.verb == "point" and timing.extra.get("miss") and not self._stopping() and not self._refused_turn:
+            missed = timing.extra.get("miss") or timing.extra.get("error")
+            if cmd.verb == "point" and missed and not self._stopping() and not self._refused_turn:
+                # What follows was written for a click that did not happen.
                 await self._retry_miss(frame)
             return
         s = self.executor.s
@@ -710,6 +738,8 @@ class SessionBrain(Steering, Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if error == "no_frame_mapping":
+            error = "stale_target"  # planned from a picture the client no longer keeps
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -816,6 +846,8 @@ class SessionBrain(Steering, Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        self._unchecked = False  # this plan is made from a new look at the screen
+        self._before = self._seen = None
         result = await super()._turn(turn)
         await self.report_updates()
         return result

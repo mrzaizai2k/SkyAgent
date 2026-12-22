@@ -33,7 +33,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "openrouter" => "OpenRouter",
         "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
         | "chatgpt" | "codex" => "OpenAI",
-        "anthropic" | "claude" => "Anthropic",
+        "anthropic" | "claude" | "claude-code" => "Anthropic",
         "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",

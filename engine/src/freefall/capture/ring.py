@@ -62,6 +62,10 @@ class FrameRing:
         with self._lock:
             return list(self._frames)[-n:] if n > 0 else []
 
+    def frames(self) -> list[Frame]:
+        with self._lock:
+            return list(self._frames)
+
     def newest(self) -> Frame | None:
         with self._lock:
             return self._frames[-1] if self._frames else None

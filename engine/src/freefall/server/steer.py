@@ -27,6 +27,8 @@ MAX_PLANS = 3  # new plans after the first, per task
 EXPECT_S = 2.0
 LOADING_S = 6.0  # after open, or a line that may load an app or page
 LOOK_S = 8.0
+MAX_LOOKS = 5
+REST_S = 0.35  # a picture unchanged this long is at rest
 # Pressed by name through Windows; anything else gets a real click on it.
 PRESSED = {
     "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
@@ -59,9 +61,26 @@ def find_named(table, name: str) -> tuple[int | None, int]:
         for narrower in (lambda el: el.get("layer"), lambda el: el["role"] in ACTIONABLE):
             fewer = [(n, el) for n, el in found if narrower(el)]
             found = fewer or found
+        found = _outermost(found)
         if found:
             return (found[0][0] if len(found) == 1 else None), len(found)
     return None, 0
+
+
+def _outermost(found):
+    """A row and the link or text inside it share a name: one thing, not two."""
+
+    def inside(a, b):
+        return (
+            b["x"] <= a["x"] and b["y"] <= a["y"]
+            and a["x"] + a["w"] <= b["x"] + b["w"] and a["y"] + a["h"] <= b["y"] + b["h"]
+        )
+
+    out = []
+    for n, el in sorted(found, key=lambda item: -item[1]["w"] * item[1]["h"]):
+        if not any(inside(el, kept) for _, kept in out):
+            out.append((n, el))
+    return out
 
 
 def names_in(table) -> set[str]:
@@ -104,6 +123,8 @@ class Steering:
     _before: set[str] | None = None  # names on screen before the last action
     _unchecked = False  # something was done since the last look or passed expect
     _loading = False
+    _seen = None  # the picture the last passed `expect` was read from
+    _before_front = None
     _last_did = ""
 
     # --------------------------------------------------------------- helpers
@@ -144,6 +165,8 @@ class Steering:
         what is new from what was there all along (a chat in the list)."""
         t = self.elements.latest if self.elements is not None else None
         self._before = names_in(t) if t else None
+        f = self.ring.newest()
+        self._before_front = f.meta.get("foreground") if f is not None else None
 
     # ------------------------------------------------------------- the lines
     async def steer(self, cmd, timing, frame, assessment) -> None:
@@ -160,6 +183,15 @@ class Steering:
         f, table = await self._fresh_table()
         f = f or frame
         n, count = find_named(table, name)
+        end = self.clock.now() + 1.2
+        while not count and self.elements is not None and self.clock.now() < end and not self._stopping():
+            if self._quiet_for() >= REST_S and table is not None:
+                break  # nothing more is coming
+            await asyncio.sleep(0.05)
+            f2, table2 = await self._fresh_table()
+            if table2 is not None:
+                f, table = f2 or f, table2
+                n, count = find_named(table, name)
         if n is not None:
             el = table.elements[n]
             self.table = table
@@ -186,40 +218,85 @@ class Steering:
             return
         await self.new_plan(cmd, timing, f"nothing on the screen is named {quote(name)}")
 
-    async def _expect(self, cmd, timing, frame) -> None:
-        want, before = _norm(cmd.args["text"]), self._before
-        limit = LOADING_S if self._loading else EXPECT_S
-        end = self.clock.now() + limit
-        listed = False
-        f = frame
-        while True:
-            f2, table = await self._fresh_table()
-            f = f2 or f
-            now = names_in(table)
-            listed = any(want in name for name in now)
-            # New since the last action: it is what the action brought. A name
-            # that was there before proves nothing, so the model looks.
-            if listed and before is not None and not any(want in name for name in before):
-                return self._passed(cmd, timing, "seen in the window")
-            if self._stopping():
-                return self._not_run(cmd)
-            left = end - self.clock.now()
-            if left <= 0 or (listed and left < limit - 0.4):
+    def _quiet_for(self) -> float:
+        """Seconds since the picture last changed."""
+        t = max((f.t for f in self.ring.frames() if f.changed), default=None)
+        return 99.0 if t is None else self.clock.now() - t
+
+    async def _wait(self, cmd, timing) -> None:
+        """`wait` is a limit: go on as soon as the screen has come to rest."""
+        began = self.clock.now()
+        limit = cmd.args["ms"] / 1000
+        while not self._stopping():
+            gone = self.clock.now() - began
+            if gone >= limit or (gone >= min(0.5, limit) and self._quiet_for() >= REST_S):
                 break
-            seq = f.seq if f is not None else 0
-            await self.ring.wait_for(lambda x, seq=seq: x.seq > seq, min(left, 0.5))
-        seen, there = await look(
-            self.gate.judge_provider, task=self.task, did=self._last_did, expected=cmd.args["text"], frame=f
-        )
-        if self._stopping():
-            return self._not_run(cmd)
-        if seen == "yes":
-            return self._passed(cmd, timing, "seen in the picture")
+            await asyncio.sleep(0.05)
+        self._log("spent", part="waiting", s=self.clock.now() - began)
+        self._steered(cmd, timing, "ok")
+
+    async def _expect(self, cmd, timing, frame) -> None:
+        """Windows' own names first, as they arrive. The model looks at the
+        picture as soon as it rests, and again when it changed after a "no"."""
+        want, before = _norm(cmd.args["text"]), self._before
+        began, after = self.clock.now(), self._last_dispatch_t
+        limit = LOADING_S if self._loading else EXPECT_S
+        rest = 1.5 if self._loading else REST_S
+        f = self.ring.newest()
+        if after is not None and (f is None or f.t <= after):
+            f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
+        looking = shown = None
+        seen, there, looks = "unsure", "", 0
+        try:
+            while True:
+                if self._stopping():
+                    return self._not_run(cmd)
+                f, gone = self.ring.newest() or f, self.clock.now() - began
+                table = None
+                if self.elements is not None and f is not None:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.02)
+                if any(want in name for name in names_in(table)):
+                    # New since the last action: it is what the action brought.
+                    # A name that was there before proves nothing (a chat in the
+                    # list), so the model looks.
+                    # In another window everything is new, so only the name of
+                    # what was opened counts there, not a chat in its list.
+                    if f.meta.get("foreground") != self._before_front:
+                        proved = self._last_did.startswith("open ") and want in _norm(self._last_did)
+                    else:
+                        proved = before is not None and not any(want in name for name in before)
+                    if proved:
+                        return self._passed(cmd, timing, "seen in the window", f)
+                if looking is not None and looking.done():
+                    seen, there = looking.result()
+                    looking = None
+                    if seen == "yes":
+                        return self._passed(cmd, timing, "seen in the picture", shown)
+                if looking is None:
+                    fresh = shown is None or (f is not None and f.jpeg != shown.jpeg)
+                    if shown is not None and (gone >= limit or looks >= MAX_LOOKS):
+                        break
+                    if shown is not None and not fresh and self._quiet_for() >= rest:
+                        break
+                    if fresh and (gone >= 0.4 or self._quiet_for() >= 0.2):
+                        shown, looks = f, looks + 1
+                        looking = asyncio.create_task(
+                            look(
+                                self.gate.judge_provider, task=self.task, did=self._last_did,
+                                expected=cmd.args["text"], frame=f,
+                            )
+                        )
+                await asyncio.sleep(0.03)
+        finally:
+            if looking is not None:
+                looking.cancel()
+            self._log("spent", part="checking", s=self.clock.now() - began)
         why = f"expected {quote(cmd.args['text'])}"
         await self.new_plan(cmd, timing, f"{why}, but {there or 'it is not visible'}", unsure=seen == "unsure")
 
-    def _passed(self, cmd, timing, how: str) -> None:
+    def _passed(self, cmd, timing, how: str, frame=None) -> None:
         self._unchecked = False
+        self._seen = frame
         self._log_check(f"{cmd.raw} -> {how}")
         self._steered(cmd, timing, "yes")
 
@@ -278,6 +355,8 @@ tap "Saved Messages"      (press the button, link, chat, tab or field with that 
 expect "Saved Messages"   (wait until that is open or visible in the right place; if it is not, the rest of your plan is cancelled and you plan again)
 - Write every step you can already name in one reply, not one step per reply. Each line runs as soon as you finish it.
 - #N and X Y are only valid for the current screenshot. After a line that changes the screen, use tap "name", keys and type.
+- Never write wait: tap and expect already wait for the screen.
+- In expect, prefer a short name exactly as the screen will show it (a title, a heading, a button). It is checked at once.
 - Put expect after every open, and after going to another chat, page, window or menu. It names what proves you are there: the chat's title, the page heading.
 - Always put expect right before you type into or send something from a place you just went to.
 - To find a chat, contact or file, prefer its search: open the app, press ctrl+k or ctrl+f if it has one, type the name, then tap the result.

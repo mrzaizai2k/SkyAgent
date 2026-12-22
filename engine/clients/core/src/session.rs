@@ -91,7 +91,9 @@ pub type Confirmer = Box<dyn FnMut(&str) -> bool>;
 /// Opens an app, folder, Settings page or link by name; returns its kind.
 pub type Opener = Box<dyn Fn(&str) -> Result<&'static str, String>>;
 
-const KEEP_FRAMES: usize = 16;
+/// Positions only, no pictures: about 10 s while the screen moves, so a line
+/// checked by a model still finds the picture it was planned from.
+const KEEP_FRAMES: usize = 64;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =

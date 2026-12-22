@@ -151,3 +151,17 @@ def test_the_log_has_no_typed_text(tmp_path):
     log.event("run_done", status="done", summary="ok")
     text = next(tmp_path.glob("*_send-hi.log")).read_text()
     assert "secret" not in text and "1.9s to first line" in text and "END    done: ok" in text
+
+
+def test_no_method_is_written_twice_in_a_class():
+    """A second `_turn` once replaced the first in silence: every `done` was
+    refused until the task ran out of rounds."""
+    import ast
+    from pathlib import Path
+
+    import freefall.server.dispatch as module
+
+    for c in ast.walk(ast.parse(Path(module.__file__).read_text())):
+        if isinstance(c, ast.ClassDef):
+            names = [f.name for f in c.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and not f.decorator_list]
+            assert len(names) == len(set(names)), c.name

@@ -31,13 +31,14 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from urllib.parse import quote as quote_url
 from dataclasses import dataclass
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
-from .open_links import instant_link, link_error
+from .open_links import instant_link, is_folder_path, link_error
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -187,6 +188,72 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+_SITES = {
+    "facebook": "https://www.facebook.com",
+    "fb": "https://www.facebook.com",
+    "messenger": "https://www.facebook.com/messages",
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "google drive": "https://drive.google.com",
+    "google maps": "https://www.google.com/maps",
+    "threads": "https://www.threads.com",
+    "instagram": "https://www.instagram.com",
+    "tiktok": "https://www.tiktok.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "shopee": "https://shopee.vn",
+}
+_SEARCHES = {
+    "google": "https://www.google.com/search?q=",
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "facebook": "https://www.facebook.com/search/top?q=",
+    "fb": "https://www.facebook.com/search/top?q=",
+    "threads": "https://www.threads.com/search?q=",
+    "tiktok": "https://www.tiktok.com/search?q=",
+    "shopee": "https://shopee.vn/search?keyword=",
+    "google maps": "https://www.google.com/maps/search/",
+    "github": "https://github.com/search?q=",
+}
+_IN_BROWSER = r"(?:\s+(?:on|in|with|using|trên|bằng)\s+(?P<browser>(?:microsoft )?edge|(?:google )?chrome|firefox|brave|opera))"
+_OPEN_SITE = re.compile(r"^(?:open|mở)\s+(?P<site>[\w ]+?)" + _IN_BROWSER + "$", re.I)
+_SEARCH_SITE = re.compile(
+    r"^(?:search|look up|find|tìm)\s+(?:for\s+)?(?P<q>.+?)\s+(?:on|in|trên)\s+(?P<site>" + "|".join(_SEARCHES) + ")"
+    + _IN_BROWSER + "?$",
+    re.I,
+)
+_DRIVE = r"(?:(?:the\s+)?(?:drive|disk|ổ(?:\s+đĩa)?)\s+)?(?P<drive>[a-z])(?:\s+drive)?:?\\?"
+_FOLDER_IN = re.compile(
+    r"^(?:open|mở)\s+(?:the\s+|my\s+)?(?:folder\s+|thư mục\s+)?(?P<name>[^\\/:*?\"<>|]+?)(?:\s+folder)?"
+    r"\s+(?:in|on|ở|trong)\s+" + _DRIVE + "$",
+    re.I,
+)
+_DRIVE_ONLY = re.compile(r"^(?:open|mở)\s+(?:the\s+)?(?:(?:drive|disk|ổ(?:\s+đĩa)?)\s+([a-z])|([a-z])\s+drive):?$", re.I)
+
+
+def _windows_open(request: str) -> Intent | None:
+    """A folder on a drive, a well-known site in a named browser, or a search
+    on such a site: one `open` line, nothing for a model to decide."""
+    s = unicodedata.normalize("NFC", request).rstrip(" .!").strip()
+    path = re.sub(r"^(?:open|mở)\s+", "", s, flags=re.I).strip("\"'")
+    if path != s and is_folder_path(path):
+        return Intent("open", text=path if len(path) > 2 else path + "\\")
+    if m := _DRIVE_ONLY.match(s):
+        return Intent("open", text=(m[1] or m[2]).upper() + ":\\")
+    if (m := _FOLDER_IN.match(s)) and not _TASKY.search(m["name"]):
+        path = f"{m['drive'].upper()}:\\{m['name'].strip()}"
+        if is_folder_path(path):
+            return Intent("open", text=path)
+    url = browser = None
+    if (m := _OPEN_SITE.match(s)) and (url := _SITES.get(m["site"].lower())):
+        browser = m["browser"]
+    elif (m := _SEARCH_SITE.match(s)) and not _TASKY.search(m["q"]) and len(m["q"]) <= 120:
+        url, browser = _SEARCHES[m["site"].lower()] + quote_url(m["q"].strip("\"'")), m["browser"]
+    if url is None:
+        return None
+    return Intent("open", text=f"{browser.title()} {url}" if browser else url)
+
+
 def match(
     text: str,
     *,
@@ -211,6 +278,8 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if platform == "windows" and (found := _windows_open(request)) is not None:
+        return found
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)

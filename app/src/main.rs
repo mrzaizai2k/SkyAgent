@@ -5,7 +5,7 @@ use freefall_client_core::{
     safety::{EVENT_TAG, KillSwitch, UserEvent, UserEventKind},
     transport::WsTransport,
 };
-use freefall_windows::win;
+use freefall_windows::{win, winlist};
 use std::{
     sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::{Duration as D, Instant},
@@ -20,9 +20,9 @@ mod services;
 use services::Services;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDNEXT, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IDCANCEL, IsIconic,
+    GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IDCANCEL, IsIconic,
     IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -65,6 +65,9 @@ fn yield_focus(hwnd: isize) -> R<()> {
                 && IsIconic(h) == 0
                 && !ours(h)
                 && !win::probe::is_cloaked(h as isize)
+                // Always on top, so next in line: the taskbar and tool windows.
+                && !winlist::is_taskbar(&win::probe::window_class(h as isize))
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
                 && SetForegroundWindow(h) != 0
             {
                 break;
@@ -255,7 +258,9 @@ fn session(hwnd: isize, task: &str, token: String, notify: impl Fn(String) -> R<
 
 fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R<()>) -> R<()> {
     let created = c.start(D::from_secs(5))?;
-    if disclosure::recipients(&created, &disclosure::env_base_url) != ["OpenAI"] {
+    // The screen goes only to the brain picked in the tray menu.
+    let picked = if services::claude_picked() { "Anthropic" } else { "OpenAI" };
+    if disclosure::recipients(&created, &disclosure::env_base_url) != [picked] {
         return Err("Unexpected screen recipient".into());
     }
     c.poll_user()?;
@@ -358,6 +363,11 @@ fn show(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+    if !BUSY.load(SeqCst)
+        && let Some(services) = app.try_state::<Services>()
+    {
+        services.wake();
+    }
 }
 
 /// Room under the bar for a message.
@@ -408,6 +418,7 @@ async fn run(
         let ready = hide_from_capture(hwnd, true).and_then(|()| yield_focus(hwnd));
         let result = match ready {
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+                win::open::open_early(&task);
                 session(hwnd, &task, token, |s| {
                     updates.send(s).map_err(|e| e.to_string())
                 })

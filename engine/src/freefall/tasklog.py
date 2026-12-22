@@ -26,6 +26,7 @@ class TaskLog:
         self.folder = Path(folder)
         self.path: Path | None = None
         self._start = 0.0
+        self._spent = {}
 
     def begin(self, title: str, model: str) -> None:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -34,6 +35,7 @@ class TaskLog:
         slug = re.sub(r"[^\w]+", "-", title.lower()).strip("-")[:40] or "task"
         self.path = self.folder / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.log"
         self._start = time.monotonic()
+        self._spent: dict[str, float] = {}
         self.line(f"TASK   {title}")
         self.line(f"MODEL  {model}")
 
@@ -48,11 +50,17 @@ class TaskLog:
         except OSError:
             self.path = None  # a full disk never stops a task
 
+    def _add(self, part: str, s: float) -> None:
+        self._spent[part] = self._spent.get(part, 0.0) + s
+
     def event(self, type_: str, **f) -> None:
         if type_ == "turn":
             self.line(f"LOOK   round {f['turn']}, picture #{f['frame_seq']}, {f['elements']} named items")
+        elif type_ == "spent":
+            self._add(f["part"], f["s"])
         elif type_ == "turn_done":
             ttft = f.get("ttft_ms")
+            self._add("thinking", (ttft or 0) / 1000)
             first = f"{ttft / 1000:.1f}s to first line" if ttft is not None else "no reply"
             self.line(f"PLAN   {first}, tokens {f.get('input_tokens')}/{f.get('output_tokens')}\n{f['text'].strip()}")
         elif type_ == "step":
@@ -71,6 +79,9 @@ class TaskLog:
             if f.get("instant"):
                 self.line(f"INSTANT {f['instant']} (no AI)")
         elif type_ == "run_done":
+            total = time.monotonic() - self._start
+            parts = self._spent | {"the rest": max(0.0, total - sum(self._spent.values()))}
+            self.line("TIME   " + ", ".join(f"{k} {v:.1f}s" for k, v in parts.items()))
             self.line(f"END    {f['status']}: {f.get('error') or f.get('summary') or ''}")
         elif type_ in ("provider_error", "rejected", "turn_retry", "stream_diverged", "repeat_skipped", "done_check"):
             self.line(f"NOTE   {type_}: " + ", ".join(f"{k}={v}" for k, v in f.items()))

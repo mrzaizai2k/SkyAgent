@@ -31,7 +31,7 @@ from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 DEFAULT_MODEL = "sonnet"
 MAX_SPARES = 3  # the planner with and without a button list, and the safety check
-SPARE_LIFE_S = 600.0  # about 160 MB each: not kept while SkyAgent sits unused
+SPARE_LIFE_S = 900.0  # about 160 MB each: not kept while SkyAgent sits unused
 LINE_LIMIT = 16 << 20
 INSTALL_HINT = "Claude Code was not found. Install it in WSL and run: claude auth login"
 SIGN_IN_HINT = "Claude Code is not signed in. In WSL, run: claude auth login"
@@ -147,6 +147,7 @@ class Spares:
 
 
 SPARES = Spares()
+_USED: list[list[str]] = []
 
 
 def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, dict]:
@@ -201,10 +202,29 @@ class ClaudeCodeProvider:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
         return self.binary
 
+    def _recent(self) -> Path | None:
+        return Path(self.workdir) / "recent.json" if self.workdir else None
+
     async def warm(self) -> None:
-        """Check the program is there. The first process starts with the first
-        request, when its instructions are known."""
-        await self._binary()
+        """Start the processes the last tasks used, waiting for their input.
+        Nothing is sent. The file holds SkyAgent's own fixed instructions and
+        options only, never a task or anything from the screen."""
+        binary, path = await self._binary(), self._recent()
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
+            return
+        for model, effort, system in rows[-MAX_SPARES:]:
+            SPARES.refill(command(binary, model, effort, system), self.workdir)
+
+    def _note_used(self, system: str) -> None:
+        path, row = self._recent(), [self.model, self.effort, system]
+        if path is None or row in _USED:
+            return
+        _USED.append(row)
+        del _USED[:-MAX_SPARES]
+        with contextlib.suppress(OSError):
+            path.write_text(json.dumps(_USED), encoding="utf-8")
 
     async def stream(
         self,
@@ -219,6 +239,7 @@ class ClaudeCodeProvider:
         if not self.answer_only:
             system = chatgpt.TEXT_PREAMBLE + system
         argv = command(await self._binary(), self.model, self.effort, system)
+        self._note_used(system)
         proc = await SPARES.take(argv, self.workdir)
         SPARES.refill(argv, self.workdir)
         deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
