@@ -10,6 +10,9 @@ from freefall.safety.gate import Verdict
 from freefall.safety.judge import ALWAYS_ASK, judge, read
 from freefall.server import dispatch
 from freefall.commands import parse_line
+from freefall.config import Config
+from freefall.decide import get_decider
+from freefall.server.session import Session
 from freefall.server.dispatch import MAX_REDIRECTS, WireGate
 
 
@@ -125,3 +128,19 @@ async def test_a_slow_or_broken_answer_goes_to_the_user():
 def test_an_ok_that_deletes_still_asks():
     assert read('{"verdict":"ok","say":"This deletes test.txt, as requested."}').verdict == "harmful"
     assert read('{"verdict":"ok","say":"Opens Saved Messages."}').verdict == "ok"
+
+
+def test_a_named_harmless_click_never_asks_and_delete_always_does():
+    async def run():
+        s = Session(Config(provider="fake", decider="local"))
+        try:
+            s.mode, s.cmd_id = "drive", "c_1"
+            g = WireGate(s, get_decider("local", s.cfg))
+            context = "Task: send hi to myself on Telegram\nRecent: "
+            for name, want in (("Search", "allow"), ("Saved Messages", "allow"), ("Delete", "confirm"), ("Pay now", "confirm")):
+                el = dict(role="AXButton", title=name, x=0, y=0, w=20, h=20)
+                assert (await g.assess(CLICK, None, context, targets=[el])).action == want, name
+        finally:
+            s.tasks.close()
+
+    asyncio.run(run())

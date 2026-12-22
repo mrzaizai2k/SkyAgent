@@ -2113,7 +2113,9 @@ class SafetyGate:
         t0 = time.perf_counter()
         answers = None
         backend = ""
-        if self.decider is not None:
+        # The keyword check as the only decider (no API key) reads the whole task
+        # too: it goes through the named-target rule below like the fallback.
+        if self.decider is not None and getattr(self.decider, "name", "") != "local":
             try:
                 # asyncio.timeout, not wait_for: a turn the brain cancels must
                 # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
