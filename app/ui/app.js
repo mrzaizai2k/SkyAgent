@@ -1,6 +1,6 @@
 const {invoke,Channel}=window.__TAURI__.core;
 const $=id=>document.getElementById(id);
-let drive=false;
+let drive=true;
 let busy=false;
 let ready=false;
 async function refreshReadiness(){
@@ -52,5 +52,5 @@ $("form").onsubmit=async e=>{
  await invoke("run",{task:$("task").value,drive,updates});
  status.textContent=drive?"Done":"Dry-run finished";
  }catch(err){status.textContent=String(err)}
- finally{clearInterval(timer);tick();busy=false;lock(false);$("go").disabled=!ready;$("dry").click()}
+ finally{clearInterval(timer);tick();busy=false;lock(false);$("go").disabled=!ready}
 };

@@ -23,7 +23,7 @@ body.working #working {display:flex; align-items:center; justify-content:center;
 </style>
 <header><svg viewBox="0 0 64 64"><path d="M7 30 56 9 39 55 30 36 46 19 24 33Z"/></svg>SkyAgent<small>ChatGPT · Dexter</small></header>
 <form id="form"><input maxlength="300" required autofocus id="task" placeholder="Ask SkyAgent to do something" autocomplete="off">
-<header><nav><button type="button" id="dry" aria-pressed="true">Dry-run</button><button id="drive" type="button" aria-pressed="false">Drive</button></nav><button id="go" disabled>Run ↗</button></header></form>
+<header><nav><button type="button" id="dry" aria-pressed="false">Dry-run</button><button id="drive" type="button" aria-pressed="true">Drive</button></nav><button id="go" disabled>Review ↗</button></header></form>
 <p>Full-screen frames go to ChatGPT and local Dexter. Dry-run simulates actions. Drive needs your approval each time.</p>
 <section><span id="status">Getting ready…</span><time id="timer">0.0 s</time></section>
 <ol id="steps"></ol>

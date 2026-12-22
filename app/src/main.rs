@@ -16,16 +16,19 @@ use services::Services;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 type R<T> = Result<T, String>;
 const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
-fn exclude(hwnd: isize) -> R<()> {
-    if unsafe { SetWindowDisplayAffinity(hwnd as _, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+/// Hidden from capture only during a task: it also hides the window from
+/// screenshots and remote desktops, which looks like the app never opened.
+fn hide_from_capture(hwnd: isize, hide: bool) -> R<()> {
+    let affinity = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    if unsafe { SetWindowDisplayAffinity(hwnd as _, affinity) } == 0 {
         return Err(format!(
-            "Cannot exclude SkyAgent from capture: {}",
+            "Cannot change SkyAgent's capture setting: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -66,21 +69,6 @@ fn yield_focus(hwnd: isize) -> R<()> {
     Err("Could not hand focus back to your window".into())
 }
 
-unsafe extern "system" fn protect_dialog(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    _: usize,
-    _: isize,
-    data: isize,
-) -> i32 {
-    if msg == TDN_CREATED as u32 {
-        unsafe {
-            *(data as *mut bool) = exclude(hwnd as isize).is_ok();
-        }
-    }
-    0
-}
-
 fn consent(hwnd: isize, task: &str) -> bool {
     let body: Vec<_> = format!(
         "Task: {task}\n\nFrames go to ChatGPT and local Dexter. Any manual input stops Drive."
@@ -92,7 +80,6 @@ fn consent(hwnd: isize, task: &str) -> bool {
         nButtonID: 101,
         pszButtonText: windows_sys::w!("Allow once"),
     }];
-    let mut protected = false;
     let cfg = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as _,
         hwndParent: hwnd as _,
@@ -103,8 +90,6 @@ fn consent(hwnd: isize, task: &str) -> bool {
         pszContent: body.as_ptr(),
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         nDefaultButton: 2,
-        pfCallback: Some(protect_dialog),
-        lpCallbackData: (&mut protected as *mut bool) as isize,
         cButtons: 1,
         pButtons: buttons.as_ptr(),
         ..Default::default()
@@ -117,7 +102,6 @@ fn consent(hwnd: isize, task: &str) -> bool {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ) == 0
-            && protected
             && answer == 101
     }
 }
@@ -298,6 +282,7 @@ async fn run(
         let ready = layout
             .shrink(&window)
             .map_err(|e| e.to_string())
+            .and_then(|()| hide_from_capture(hwnd, true))
             .and_then(|()| yield_focus(hwnd));
         let result = match ready {
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
@@ -311,7 +296,8 @@ async fn run(
             Err(e) => Err(e),
         };
         let restored = layout.restore(&window).map_err(|e| e.to_string());
-        result.and(restored)
+        let shown = hide_from_capture(hwnd, false);
+        result.and(restored).and(shown)
     }
     .await;
     BUSY.store(false, SeqCst);
@@ -322,7 +308,11 @@ fn main() {
         // A second launch shows the open window instead of fighting for the ports.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
                 let _ = window.show();
+                if !BUSY.load(SeqCst) {
+                    let _ = window.center();
+                }
                 let _ = window.set_focus();
             }
         }))
@@ -337,8 +327,9 @@ fn main() {
                 tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                     .data_directory(local.join("webview"))
                     .build()?;
-            exclude(window.hwnd()?.0 as isize)?;
+            window.center()?;
             window.show()?;
+            window.set_focus()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![run, stop, readiness])
