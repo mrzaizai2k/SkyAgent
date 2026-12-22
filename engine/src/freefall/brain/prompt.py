@@ -167,7 +167,8 @@ GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 
 
 POINT_PROMPT = """
 Pointer lane (available in this session):
-point "Click the \\"Apply\\" button"   (one short mouse step: click, double click, right click, drag or scroll; a fast pointer model finds the target and acts)
+point "Click the \\"Apply\\" button at the top"   (Dexter can click, double-click, right-click, hover, hold, drag sliders or items, pan maps and canvases, and scroll)
+- Start with a verb. Quote exact visible text, name the control and location, and give one target per line. For drags, specify the destination or slider value. For scrolling, give the direction and required text, e.g. point "Scroll down until \\"Nordic cabinet\\" is visible". Verify on the next frame. If missed, reword once, then switch methods.
 - Prefer point over guessing coordinates for small or hard-to-find targets. One target per point line. Type and press keys yourself.
 """
 

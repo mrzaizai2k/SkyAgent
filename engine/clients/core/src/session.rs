@@ -140,6 +140,7 @@ struct TaskCapture {
     quiet: u32,
     dirty: bool,
     after_action: bool,
+    stable_from: u32,
     read: Option<Instant>,
     pending: Option<PendingTree>,
 }
@@ -364,6 +365,7 @@ impl<T: Transport> Client<T> {
                 return Ok(());
             }
         };
+        self.capture.stable_from = self.seq + 1;
         let rows = privacy::element_table(&tree, job.front.owner, job.size);
         // Only identical intervening frames in the same foreground survive.
         for seq in job.seq..=self.seq {
@@ -376,6 +378,7 @@ impl<T: Transport> Client<T> {
         let state = &mut self.capture;
         let switched = self.seq == self.generation;
         if changed || switched {
+            state.stable_from = self.seq;
             if state.pending.take().is_some() {
                 state.after_action = true;
             }
@@ -392,7 +395,11 @@ impl<T: Transport> Client<T> {
             if let Some(reply) = self.b.ax.request_tree(f, mapping) {
                 state.pending = Some(PendingTree {
                     front: f,
-                    seq: self.seq,
+                    seq: if state.dirty {
+                        state.stable_from.max(self.seq.saturating_sub(15))
+                    } else {
+                        self.seq
+                    },
                     size: mapping.frame,
                     reply,
                 });
@@ -645,7 +652,12 @@ impl<T: Transport> Client<T> {
             BrainEvent::Other(kind)
                 if self.capture.enabled && matches!(kind.as_str(), "pointer.start" | "pointer.end") =>
             {
+                if kind == "pointer.end" && self.b.input.held().iter().any(|key| key.starts_with("mouse_")) {
+                    // An interrupted hold may have lost its gated release.
+                    self.release_input();
+                }
                 self.capture.pointer = kind == "pointer.start";
+                self.capture.stable_from = self.seq;
                 self.capture.pending = None;
                 self.capture.dirty = true;
                 self.capture.after_action = true;
@@ -687,6 +699,7 @@ impl<T: Transport> Client<T> {
                 self.capture.pending = None;
                 self.capture.dirty = true;
                 self.capture.after_action = true;
+                self.capture.stable_from = self.seq + 1;
                 self.capture.quiet = 0;
                 std::thread::sleep(Duration::from_millis(32));
                 if self.poll_user()? != Decision::Ignore {

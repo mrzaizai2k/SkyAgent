@@ -40,7 +40,7 @@ WARMUP_TIMEOUT_S = 240.0  # first MLX forward pass compiles kernels
 STEP_TIMEOUT_S = 10.0
 OPEN_TIMEOUT_S = 10.0
 CURSOR = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
-PRESSES = ("click", "double", "drag", "scroll")
+PRESSES = ("click", "double", "drag", "scroll", "hold")
 
 
 class PointerError(ValueError):
@@ -58,11 +58,14 @@ class PointResult:
     setup_ms: float = 0.0  # connect + view + warmup + session
     first_press_ms: float | None = None  # instruction -> first click-like line
     capture: Rect | None = None
+    changed: bool | None = None
 
     def summary(self) -> str:
         s = f"pointer {self.status}"
         if self.detail:
             s += f" ({self.detail})"
+        if self.changed is not None:
+            s += ", screen changed" if self.changed else ", screen unchanged"
         if self.step_ms:
             ordered = sorted(self.step_ms)
             s += f", {self.steps} steps, step median {ordered[len(ordered) // 2]:.0f} ms, max {ordered[-1]:.0f} ms"
@@ -184,7 +187,7 @@ class DexterPointer:
         package_version: str = "freefall",
         connect: Callable | None = None,
         max_presses: int = 2,
-        max_scrolls: int = 10,
+        max_scrolls: int = 32,
     ):
         self.url = check_url(url)
         self.key = key
@@ -196,6 +199,13 @@ class DexterPointer:
         self.draw_cursor = draw_cursor
         self.package_version = package_version
         self._connect = connect
+        self.keep_open = False
+        self._idle = None
+
+    async def close(self):
+        if self._idle is not None:
+            (ws, _), self._idle = self._idle, None
+            await ws.close()
 
     # ------------------------------------------------------------ frames
     def _bounds(self, frame):
@@ -304,12 +314,29 @@ class DexterPointer:
             img = self._source(frame)
         except Exception as exc:
             return PointResult("error", f"frame guard: {exc}")
+        # Ignore hover effects and setup-time animations before the first press.
+        before = frame
+        pressed = False
+
+        async def run_line(line):
+            nonlocal before, pressed
+            if line.split()[0] in PRESSES and not pressed:
+                pressed = True
+                latest = frames.newest()
+                if latest and (not self.foreground_only or latest.meta.get("foreground") == frame.meta.get("foreground")):
+                    before = latest
+            return await dispatch(line)
+
+        cached, self._idle = self._idle, None
         try:
-            ws = await self._open()
+            ws, cfg = cached if cached else (await self._open(), None)
         except Exception as exc:
             return PointResult("error", f"cannot reach dexter-server at {self.url}: {type(exc).__name__}")
         try:
-            return await self._session(ws, instruction, frames, frame, img, dispatch, should_stop, t_start, _warmup)
+            result = await self._session(ws, cfg, instruction, frames, frame, img, run_line, should_stop, t_start, _warmup)
+            if not _warmup and not stop_after_press and not should_stop():
+                await self._verify(result, instruction, frames, before)
+            return result
         except (PointerError, wire.WireError) as exc:
             return PointResult("error", str(exc)[:300])
         except (OSError, TimeoutError) as exc:
@@ -317,14 +344,49 @@ class DexterPointer:
         except Exception as exc:  # websockets.ConnectionClosed and friends
             return PointResult("error", f"dexter-server: {type(exc).__name__}: {str(exc)[:200]}")
         finally:
-            try:
-                await ws.close()
-            except Exception:
-                pass
+            if self._idle is None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
 
-    async def _session(self, ws, instruction, frames, frame, img, dispatch, should_stop, t_start, warmup) -> PointResult:
-        await ws.send(wire.config(self.package_version))
-        _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
+    async def _verify(self, result, instruction, frames, before):
+        if result.status not in ("done", "timeout", "impossible", "limit"):
+            return
+        # Require an observation AFTER the session, including a fresh heartbeat.
+        seq = frames.seq
+        fresh = await frames.wait_for(
+            lambda f: f.seq > seq and (not self.foreground_only or "foreground" in f.meta), 1.25
+        )
+        if fresh is None:
+            if result.status == "done":
+                result.status = "unchecked"
+            result.detail = (result.detail + " no fresh frame, inspect before repeating").strip()
+            return
+        if (fresh.width, fresh.height) != (before.width, before.height):
+            result.status, result.detail = "unchecked", "frame size changed"
+            return
+        if self.foreground_only and fresh.meta.get("foreground") != before.meta.get("foreground"):
+            result.status, result.detail = "unchecked", "foreground changed, inspect the new window"
+            return
+        changed = fresh.jpeg != before.jpeg
+        if changed and self.foreground_only:
+            bounds = self._bounds(before)
+            changed = self._source(before).crop(bounds).tobytes() != self._source(fresh).crop(bounds).tobytes()
+        result.changed = changed
+        hover = instruction.lstrip().lower().startswith(("hover", "move "))
+        if result.status == "done":
+            if not hover and result.first_press_ms is None:
+                result.status, result.detail = "miss", "no acknowledged press or scroll"
+            elif not changed and not hover:
+                result.status, result.detail = "miss", "screen unchanged, inspect before retrying"
+            else:
+                result.detail = "verify the target on the new frame"
+
+    async def _session(self, ws, cfg, instruction, frames, frame, img, dispatch, should_stop, t_start, warmup):
+        if cfg is None:
+            await ws.send(wire.config(self.package_version))
+            _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
         if not cfg.image_on_every_capture or cfg.combine != "play_steps":
             raise PointerError("this dexter-server does not serve a step model")
         x, y, right, bottom = self._bounds(frame)
@@ -359,6 +421,8 @@ class DexterPointer:
             try:
                 await ws.send(wire.session("session_end", sid))
                 await self._expect(ws, {"session_ended"}, 2.0)
+                if self.keep_open and not should_stop() and result.status not in ("error", "stopped"):
+                    self._idle = ws, cfg
             except Exception:
                 pass
         return result
@@ -374,6 +438,10 @@ class DexterPointer:
         state[0], state[1] = (cx - lane.capture.x) / lane.capture.w, (cy - lane.capture.y) / lane.capture.h
         t0 = time.perf_counter()
         ending: list[str] = []
+        verb_hint = instruction.strip().lower()
+        scrolling = verb_hint.startswith("scroll")
+        hovering = verb_hint.startswith(("hover", "move "))
+        holding = verb_hint.startswith("hold")
         used = {False: 0, True: 0}  # click-like presses, scrolls
         dropped: list[str] = []
 
@@ -391,10 +459,22 @@ class DexterPointer:
             # In order, one at a time: each line waits for the gate and the client.
             while True:
                 line = await queue.get()
-                if line is None or dropped:
+                if line is None or dropped or should_stop():
                     return
                 try:
                     ok = await dispatch(line)
+                    if ok and line == "hold mouse left":
+                        result.first_press_ms = (time.perf_counter() - t0) * 1000
+                        try:
+                            for _ in range(15):
+                                if should_stop():
+                                    break
+                                await asyncio.sleep(0.05)
+                        finally:
+                            ok = await dispatch("release mouse")
+                        if ok:
+                            ending.append("stopped" if should_stop() else "pressed" if self._stop_after_press else "done")
+                            return
                 except Exception as exc:
                     ok = False
                     failed.append(f"{line}: {type(exc).__name__}")
@@ -403,8 +483,8 @@ class DexterPointer:
                     return
                 if result.first_press_ms is None and line.split()[0] in PRESSES:
                     result.first_press_ms = (time.perf_counter() - t0) * 1000
-                    if self._stop_after_press:
-                        ending.append("pressed")
+                    if self._stop_after_press or (self.foreground_only and not scrolling):
+                        ending.append("pressed" if self._stop_after_press else "done")
                         return
 
         async def receiver() -> None:
@@ -429,6 +509,24 @@ class DexterPointer:
                     ending.append("done" if value.step_status == "complete" else "impossible")
                     return
                 g = classify(value.rows, lane.held, cfg.button_threshold, cfg.scroll_threshold, cfg.scroll_gain)
+                if hovering and g.kind != "move":
+                    ending.append("impossible")
+                    return
+                if scrolling and g.kind not in ("scroll", "move"):
+                    ending.append("impossible")
+                    return
+                if holding and g.kind not in ("move", "click", "hold"):
+                    ending.append("impossible")
+                    return
+                if holding and g.kind in ("click", "hold"):
+                    x, y = to_px(g.x, g.y, lane.capture)
+                    lines = [f"move {x} {y}", "hold mouse left"]
+                    lane.sent.extend([*lines, "release mouse"])
+                    for line in lines:
+                        queue.put_nowait(line)
+                    # The sender owns the bounded hold and its release.
+                    await asyncio.shield(send_task)
+                    return
                 for line in lane.lines(g):
                     verb = line.split()[0]
                     used[verb == "scroll"] += verb in PRESSES
@@ -436,7 +534,7 @@ class DexterPointer:
                         # The screen did not show the effect Dexter wanted, so it
                         # presses again. Never repeat a click without limit.
                         result.detail = f"press limit ({self.max_presses} clicks, {self.max_scrolls} scrolls) reached"
-                        ending.append("stopped")
+                        ending.append("limit" if scrolling else "stopped")
                         return
                     queue.put_nowait(line)
 
@@ -508,13 +606,19 @@ class DexterPointer:
                 await ws.send(wire.obs(sid, jpeg, tuple(state), fid, fid / hz, request))
                 state[4] = 0.0  # a scroll is reported once
         finally:
+            cancelled = should_stop() or asyncio.current_task().cancelling()
+            if cancelled:
+                send_task.cancel()
             recv_task.cancel()
             queue.put_nowait(None)
             await asyncio.gather(recv_task, return_exceptions=True)
             # Let lines already decided finish: they are short and gated.
             try:
                 async with asyncio.timeout(STEP_TIMEOUT_S):
-                    await send_task
+                    if cancelled:
+                        await asyncio.gather(send_task, return_exceptions=True)
+                    else:
+                        await send_task
             except TimeoutError:
                 send_task.cancel()
                 if result.status == "done":

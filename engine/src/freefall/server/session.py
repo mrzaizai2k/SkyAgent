@@ -1317,6 +1317,9 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
+                pointer = getattr(b, "pointer", None)
+                if pointer is not None:
+                    pointer.keep_open = True
                 try:
                     if routine is None:
                         result = await b.run(t.title)
@@ -1332,6 +1335,9 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+                    if pointer is not None and hasattr(pointer, "close"):
+                        with suppress(Exception):
+                            await pointer.close()
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))

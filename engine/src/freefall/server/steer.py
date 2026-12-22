@@ -172,14 +172,18 @@ class Steering:
                 sub.args["foreground_only"] = True
                 sub.source = f"tap {quote(name)}"
                 self._log_check(f"tap {quote(name)} -> {line}")
-                return await self._dispatch(sub, timing, f)
+                await self._dispatch(sub, timing, f)
+                self._last_did = sub.source
+                return
         if count > 1:
             await self.new_plan(cmd, timing, f"{count} things on the screen are named {quote(name)}: say which one")
             return
         if self.pointer is not None:
             self._log_check(f"tap {quote(name)} -> not in Windows' list, Dexter looks for it")
             sub = Command("point", {"text": f'Click "{name}"'}, f'point "Click \\"{name}\\""', cmd.index)
-            return await self._dispatch(sub, timing, f)
+            await self._dispatch(sub, timing, f)
+            self._last_did = f"tap {quote(name)}"
+            return
         await self.new_plan(cmd, timing, f"nothing on the screen is named {quote(name)}")
 
     async def _expect(self, cmd, timing, frame) -> None:

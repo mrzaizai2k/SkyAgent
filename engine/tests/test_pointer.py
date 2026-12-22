@@ -236,7 +236,7 @@ def test_owner_drive_negotiates_only_the_window_and_offsets_clicks():
                 return True
 
             result = await pointer.point("Click OK", frames=ring, dispatch=dispatch)
-            assert result.status == "done" and lines == ["click 160 140"]
+            assert result.status == "unchecked" and lines == ["click 160 140"]
             assert fake.obs_sizes == {(100, 80)}
             assert dict(fake.seen)["view"]["display"] == dict(x=0, y=0, w=200, h=140)
 
@@ -261,7 +261,7 @@ def test_miss_allows_two_fresh_frames_then_stops():
             await brain.raw(['point "Click OK"'])
             assert brain.last_point.status == "miss"
             assert brain.killswitch.stopped == (attempt == 3)
-        assert len(brain.pointer.calls) == 3
+        assert len(brain.pointer.calls) == 2  # third attempt is intercepted before Dexter
 
     asyncio.run(run())
 
@@ -273,7 +273,7 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
         (rows(0.5, 0.5), "complete"),
     ]
     result, lines, fake = asyncio.run(run_pointer(steps))
-    assert result.status == "done", result
+    assert result.status == "unchecked", result  # no new frame arrived
     assert lines == ["click 200 150"]  # the move is under 3 px from the start point
     assert result.steps == 3 and len(result.step_ms) == 3 and result.inference_ms == [12.5] * 3
     kinds = [k for k, _ in fake.seen]
@@ -289,6 +289,47 @@ def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     obs = [d for k, d in fake.seen if k == "obs"]
     assert all(len(o["state"]) == 5 for o in obs)
     assert [o["frame_id"] for o in obs] == sorted({o["frame_id"] for o in obs})
+
+
+def test_hold_releases_on_stop_and_reuses_connection():
+    async def run():
+        steps = [(rows(0.25, 0.5, left=(1, 1, 1, 1)), None)] * 2
+        async with dexter(steps) as (fake, connect):
+            p = DexterPointer("ws://127.0.0.1:8770/ws", connect=connect)
+            p.keep_open = True
+            lines = []
+
+            async def dispatch(line):
+                lines.append(line)
+                return True
+
+            ring = ring_with(masked_jpeg())
+            await p.point("Warm-up", frames=ring, dispatch=dispatch, _warmup=True)
+            await p.point("Hold OK", frames=ring, dispatch=dispatch, should_stop=lambda: "hold mouse left" in lines)
+            await p.close()
+            assert [k for k, _ in fake.seen].count("config") == 1
+            assert lines == ["move 125 150", "hold mouse left", "release mouse"]
+
+    asyncio.run(run())
+
+
+def test_verify_fresh_heartbeat_and_hover():
+    async def run():
+        p = DexterPointer("ws://127.0.0.1:8770/ws")
+        ring = ring_with(masked_jpeg())
+        for instruction, expected in [("Click OK", "miss"), ("Hover over OK", "done")]:
+            result = PointResult("done", first_press_ms=None if expected == "done" else 25)
+            before = ring.newest()
+            asyncio.get_running_loop().call_soon(ring.push, Frame(before.jpeg, W, H, 1, changed=False))
+            await p._verify(result, instruction, ring, before)
+            assert result.status == expected and result.changed is False
+        result = PointResult("done", first_press_ms=25)
+        before = ring.newest()
+        asyncio.get_running_loop().call_soon(ring.push, Frame(masked_jpeg(outside=True), W, H, 2))
+        await p._verify(result, "Click OK", ring, before)
+        assert result.status == "done" and result.changed is True
+
+    asyncio.run(run())
 
 
 def test_pointer_times_out_without_the_last_command_ack(monkeypatch):
@@ -327,7 +368,7 @@ def test_frame_guard_refuses_before_anything_is_sent():
     assert result.status == "error" and "frame guard" in result.detail
     assert fake.seen == [] and lines == []  # no connection, no frame
     ok, _, fake = asyncio.run(run_pointer([(rows(0.5, 0.5), "complete")], guard=guard))
-    assert ok.status == "done" and fake.obs_sizes
+    assert ok.status == "unchecked" and fake.obs_sizes
 
 
 def test_guard_failure_mid_run_has_its_own_error_and_drops_queued_lines():

@@ -1581,10 +1581,18 @@ class Brain:
             )
             if not ok and self.stops_on_refused_line:
                 self.killswitch.trigger(f"{line} inside {cmd.raw} was denied or failed")
-            clicked |= ok and sub.verb in ("click", "double", "drag")
+            clicked |= ok and sub.verb in ("click", "double", "drag", "scroll", "hold")
             return ok
 
         instruction = cmd.args["text"]
+        previous = self.timings[-1].extra if self.timings else {}
+        misses = previous.get("point_misses", 0)
+        if misses >= 2:
+            timing.dispatched_t = self.clock.now()
+            timing.extra.update(miss=True, point_misses=misses)
+            self.feedback.append("Two pointer attempts failed. Use an element or another method.")
+            self._finish_timing(timing)
+            return
         self.print(f"point: {instruction!r} -> {self.pointer.name}")
         activity = getattr(self.pointer, "activity", None)
         if activity:
@@ -1601,10 +1609,18 @@ class Brain:
             if activity:
                 await activity("pointer.end")
         timing.dispatched_t = self.clock.now()
-        if guarded and result.status == "done" and not clicked:
-            result.status, result.detail = "miss", "no click acknowledged"
-        if guarded and result.status not in ("done", "pressed") and not clicked:
+        hover = instruction.strip().lower().startswith(("hover", "move "))
+        if guarded and result.status == "done" and not clicked and not hover:
+            result.status, result.detail = "miss", "no press or scroll acknowledged"
+        if result.status in ("miss", "impossible", "timeout", "limit", "unchecked"):
             timing.extra["miss"] = True
+            timing.extra["point_misses"] = misses + 1
+            if misses or result.status == "unchecked":
+                self.feedback.append("Check the result before acting. Switch from point to an element or another method.")
+            else:
+                self.feedback.append("Inspect the new frame. Only if still missed, retry point once with clearer wording.")
+        elif result.status == "done":
+            self.feedback.append("Check the new frame for the intended result. A screen change alone cannot prove success.")
         summary = result.summary()
         self.print(f"  {summary}")
         self.confirmed.append(f"{cmd.raw} ({summary})")
@@ -1616,6 +1632,7 @@ class Brain:
             "point",
             instruction=instruction,
             status=result.status,
+            changed=result.changed,
             detail=result.detail,
             steps=result.steps,
             step_ms=[round(v, 1) for v in result.step_ms],
