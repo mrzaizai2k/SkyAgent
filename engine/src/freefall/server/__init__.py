@@ -292,11 +292,18 @@ async def serve(host, port, cfg):
     prewarm = os.environ.get("SKYAGENT_WARM") == "1"
     if prewarm:
         from ..point import get_pointer
+        from ..planner_choice import choice
         from ..providers import get_provider
+
+        async def warm_planner():
+            try:
+                await get_provider(choice(cfg.provider)[0], cfg).warm()
+            except Exception as exc:  # the first task says what is wrong
+                print(f"planner warm-up skipped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
         pointer = get_pointer(cfg.pointer, cfg)
         async with asyncio.TaskGroup() as warm:
-            warm.create_task(get_provider(cfg.provider, cfg).warm())
+            warm.create_task(warm_planner())
             if pointer is not None:
                 warm.create_task(pointer.warm())
     hub = Hub(cfg, owner_token=owner_token, provider_warmed=prewarm)

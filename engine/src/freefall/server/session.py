@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -34,6 +35,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..planner_choice import choice, switch_hint
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -266,6 +268,8 @@ class Session:
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
+        self.default_provider = cfg.provider
+        self.strong_provider = os.environ.get("SKYAGENT_STRONG")
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
@@ -1062,7 +1066,7 @@ class Session:
         if planning and not guide and model is None and self.platform == "windows" and self.screen_drive:
             b.steering = True
             b.hints.append(STEER_PROMPT)
-            strong = os.environ.get("SKYAGENT_STRONG")
+            strong = self.strong_provider
             if strong and strong != b.provider.name:
                 b.strong = get_provider(strong, cfg)
                 b.strong.effort = "medium"
@@ -1137,6 +1141,10 @@ class Session:
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         store = self.learned() if user and key is None and provider is None else None
+        if os.environ.get("SKYAGENT_CONFIG"):
+            picked, self.strong_provider = choice(self.default_provider)
+            if picked != self.cfg.provider:
+                self.cfg = dataclasses.replace(self.cfg, provider=picked)
         if store is not None and (lesson := learned.match(text)):
             return self.start_lesson(text, store, *lesson)
         routine = None
@@ -1364,6 +1372,7 @@ class Session:
                     candidate = b.recording.candidate(result.status)
             else:
                 message = failure_message(result)
+                message = with_hint(message, switch_hint(message))
                 if result.status == "timeout" or timed_out(result.error or ""):
                     message = with_hint(message, slow_local_hint(self.cfg, self.platform))
                 self.tasks.note(failure_note(result, message), t.id)
@@ -1395,6 +1404,7 @@ class Session:
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
         message = f"Task failed: {error_text(exc)}"[:300]
+        message = with_hint(message, switch_hint(message))
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
             message = with_hint(message, slow_local_hint(self.cfg, getattr(self, "platform", None)))
         self.stopped.add(t.id)

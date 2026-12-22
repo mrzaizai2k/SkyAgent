@@ -59,6 +59,12 @@ class TaskLog:
             took = f.get("took")
             what = f.get("error") or f.get("verdict") or "ok"
             self.line(f"STEP   {f['command']}  -> {what}" + (f"  ({took:.2f}s)" if took is not None else ""))
+        elif type_ == "point":
+            # Not what it was asked for: the STEP line has that already.
+            self.line(
+                f"DEXTER {f['status']}: {f['detail']}".rstrip(": ")
+                + f"  ({f['steps']} looks, first press {f['first_press_ms'] or 0:.0f} ms)"
+            )
         elif type_ == "check":
             self.line(f"CHECK  {f['text']}")
         elif type_ == "task_start":

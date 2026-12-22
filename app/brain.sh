@@ -13,7 +13,11 @@ brain)
             done
         fi
     fi
-    export FREEFALL_CODEX_BIN SKYAGENT_WARM=1 SKYAGENT_JUDGE=1 SKYAGENT_STREAM=1
+    [ -n "$FREEFALL_CODEX_BIN" ] || unset FREEFALL_CODEX_BIN
+    [ -z "${FREEFALL_CODEX_BIN:-}" ] || export FREEFALL_CODEX_BIN
+    export SKYAGENT_WARM=1 SKYAGENT_JUDGE=1 SKYAGENT_STREAM=1
+    # The ChatGPT brain; "planner": "claude" in config.json picks the Claude one.
+    export SKYAGENT_CLAUDE=claude-code:sonnet SKYAGENT_CLAUDE_STRONG=claude-code:opus
     export SKYAGENT_STRONG=chatgpt:gpt-6.2-sol SKYAGENT_LOGS="$PWD/logs"
     export FREEFALL_MAX_SECONDS=600 FREEFALL_MAX_TURNS=40
     export TMPDIR="$PWD/brain-venv/tmp" PYTHONDONTWRITEBYTECODE=1

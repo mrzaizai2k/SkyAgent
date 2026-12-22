@@ -13,7 +13,7 @@ use std::{
 use tauri::{
     Manager, WindowEvent,
     ipc::Channel,
-    menu::MenuBuilder,
+    menu::{CheckMenuItem, MenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 mod services;
@@ -436,9 +436,18 @@ fn main() {
                 .data_directory(local.join("webview"))
                 .build()?;
             show(app.handle());
+            let claude = services::claude_picked();
+            let brains = [
+                CheckMenuItem::with_id(app, "chatgpt", "Brain: ChatGPT", true, !claude, None::<&str>)?,
+                CheckMenuItem::with_id(app, "claude", "Brain: Claude", true, claude, None::<&str>)?,
+            ];
             let menu = MenuBuilder::new(app)
                 .text("show", "Open SkyAgent")
                 .text("learned", "What I learned")
+                .separator()
+                .item(&brains[0])
+                .item(&brains[1])
+                .separator()
                 .text("off", "Turn off control of this PC")
                 .separator()
                 .text("quit", "Quit")
@@ -448,10 +457,17 @@ fn main() {
                 .tooltip("SkyAgent")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
+                .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show(app),
                     "learned" => {
                         let _ = show_learned();
+                    }
+                    id @ ("chatgpt" | "claude") => {
+                        let _ = services::pick_brain(id == "claude");
+                        // Windows ticks a clicked item by itself: show what is saved.
+                        let claude = services::claude_picked();
+                        let _ = brains[0].set_checked(!claude);
+                        let _ = brains[1].set_checked(claude);
                     }
                     "off" => {
                         stop();

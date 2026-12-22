@@ -26,12 +26,44 @@ struct Config {
     codex_bin: Option<String>,
     #[serde(default)]
     dexter_command: Vec<String>,
+    /// "chatgpt" (the default) or "claude"; the brain reads it for each task.
+    #[allow(dead_code)]
+    planner: Option<String>,
+}
+
+fn config_path() -> R<PathBuf> {
+    Ok(crate::data_dir()?.join("config.json"))
+}
+
+fn read_config() -> R<serde_json::Map<String, serde_json::Value>> {
+    let path = config_path()?;
+    match fs::read_to_string(&path) {
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// True when Claude is the brain, false for ChatGPT.
+pub fn claude_picked() -> bool {
+    read_config().is_ok_and(|c| c.get("planner").and_then(|p| p.as_str()) == Some("claude"))
+}
+
+/// Save the brain picked in the tray menu; every other setting stays.
+pub fn pick_brain(claude: bool) -> R<()> {
+    let mut config = read_config()?;
+    config.insert("planner".into(), if claude { "claude" } else { "chatgpt" }.into());
+    let path = config_path()?;
+    let next = path.with_extension("json.new");
+    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    fs::write(&next, text).map_err(|e| e.to_string())?;
+    fs::rename(&next, &path).map_err(|e| e.to_string())
 }
 
 impl Config {
     fn load() -> R<Self> {
-        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
-            .join("SkyAgent/config.json");
+        let path = config_path()?;
         match fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("{}: {e}", path.display())),
@@ -71,6 +103,8 @@ impl Config {
             cmd.env("SKYAGENT_LEARNED", crate::learned_file()?);
             // "/p" turns the Windows path into its WSL one.
             exported.push_str(":SKYAGENT_LEARNED/p");
+            cmd.env("SKYAGENT_CONFIG", config_path()?);
+            exported.push_str(":SKYAGENT_CONFIG/p");
         }
         cmd.env("WSLENV", exported.trim_start_matches(':'))
             .stdin(Stdio::piped())
@@ -261,7 +295,7 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.distro.is_none() && cfg.wsl_root.is_none() && cfg.dexter_command.is_empty());
         let cfg: Config = serde_json::from_str(
-            r#"{"distro":"Local Linux","dexter_command":["local-dexter","serve"]}"#,
+            r#"{"distro":"Local Linux","planner":"claude","dexter_command":["local-dexter","serve"]}"#,
         )
         .unwrap();
         assert_eq!(cfg.distro.as_deref(), Some("Local Linux"));

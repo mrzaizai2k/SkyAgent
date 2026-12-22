@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import time
 import uuid
 from collections import deque
@@ -34,6 +35,8 @@ from . import wire
 from .gestures import Lane, classify, presses_twice, to_px
 from .wire import Rect
 
+# Dexter's grids run from 800x608 to 960x512.
+MIN_ASPECT, MAX_ASPECT = 1.32, 1.87
 JPEG_QUALITY = 50  # what Dexter's own client sends
 LIT = 24
 WARMUP_TIMEOUT_S = 240.0  # first MLX forward pass compiles kernels
@@ -218,6 +221,21 @@ class DexterPointer:
                 return x, y, r, b
         raise PointerError("missing foreground window")
 
+    def _view_bounds(self, frame):
+        """The front window, widened to a shape Dexter serves: it refuses a
+        narrow window and cuts the top and bottom off a tall one. The client
+        still refuses a click outside the front window."""
+        x, y, r, b = self._bounds(frame)
+        w, h = r - x, b - y
+        if self.foreground_only:
+            if w < h * MIN_ASPECT:
+                w = min(frame.width, math.ceil(h * MIN_ASPECT))
+            elif w > h * MAX_ASPECT:
+                h = min(frame.height, math.ceil(w / MAX_ASPECT))
+            x = max(0, min((x + r - w) // 2, frame.width - w))
+            y = max(0, min((y + b - h) // 2, frame.height - h))
+        return x, y, x + w, y + h
+
     def _source(self, frame) -> Image.Image:
         """Decode one ring frame after the guard passed it."""
         if self.guard is not None:
@@ -389,7 +407,7 @@ class DexterPointer:
             _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
         if not cfg.image_on_every_capture or cfg.combine != "play_steps":
             raise PointerError("this dexter-server does not serve a step model")
-        x, y, right, bottom = self._bounds(frame)
+        x, y, right, bottom = self._view_bounds(frame)
         size = (right - x, bottom - y)
         display = Rect(0, 0, *size)
         box = None if self.foreground_only else lit_bbox(img)
@@ -397,6 +415,12 @@ class DexterPointer:
         await ws.send(wire.view(display, wanted))
         kind, value = await self._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
         if kind == "view_refused" and wanted != display:
+            await ws.send(wire.view(display, display))
+            kind, value = await self._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
+        if kind == "view_refused" and self.foreground_only and size != (frame.width, frame.height):
+            # Too small or an odd shape: the whole screen.
+            x, y, size = 0, 0, (frame.width, frame.height)
+            display = Rect(0, 0, *size)
             await ws.send(wire.view(display, display))
             kind, value = await self._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
         if kind == "view_refused":
