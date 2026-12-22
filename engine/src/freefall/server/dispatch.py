@@ -18,6 +18,7 @@ from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.judge import ALWAYS_ASK, judge
 from ..tasks.routines import Recording
 
 
@@ -141,6 +142,14 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.redirect = ""  # why the last step was aimed at the wrong place
+        self.redirects = 0
+        self.judge_provider = None
+        if live and os.environ.get("SKYAGENT_JUDGE") == "1":
+            from ..providers import get_provider
+
+            self.judge_provider = get_provider(cfg.provider, cfg)
+            self.judge_provider.answer_only = True
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -165,6 +174,48 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
+    async def focus_ok(self, cmd, verdict) -> bool:
+        """Only the keyboard focus was in doubt, and the client, which can
+        read it exactly, says it is a field this line is safe in. The client
+        answers `check_focus` itself; the user sees nothing."""
+        if verdict.reason != "the focused element is unknown" or self.held_keys() or self.mouse_held():
+            return False
+        if cmd.verb == "type" and all(ch.isprintable() for ch in cmd.args["text"]):
+            kind = "text"
+        elif cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
+            kind = "search"
+        else:
+            return False
+        key = uuid.uuid4().hex
+        return (
+            await self.s.request(
+                key,
+                "confirm.request",
+                5,
+                confirm_id=key,
+                cmd_id=self.s.cmd_id,
+                summary=cmd.raw,
+                countdown_s=5,
+                check_focus=kind,
+            )
+            is True
+        )
+
+    async def look(self, cmd, step, verdict):
+        """Ask the model about the step on a picture taken after the last line."""
+        s = self.s
+        seen = s.ring.newest()
+        if seen is not None:
+            await s.ring.wait_for(lambda f: f.seq > seen.seq, 2)
+        task = s.tasks.get(s.current) if s.current else None
+        return await judge(
+            self.judge_provider,
+            task=task.title if task else "",
+            step=step,
+            reason=verdict.reason,
+            frame=s.ring.newest(),
+        )
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -177,22 +228,31 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        extra = {}
-        if verdict.reason == "the focused element is unknown" and not self.held_keys() and not self.mouse_held():
-            # Only the focus is in doubt, and the client can read it exactly.
-            if cmd.verb == "type" and all(ch.isprintable() for ch in cmd.args["text"]):
-                extra["check_focus"] = "text"
-            elif cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
-                extra["check_focus"] = "search"
+        held = " (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""
+        say = ""
+        if self.judge_provider is not None:
+            if await self.focus_ok(cmd, verdict):
+                await s.label("Working")
+                return True
+            if not ALWAYS_ASK.search(verdict.reason):
+                looked = await self.look(cmd, what + held, verdict)
+                if looked.verdict == "ok":
+                    await s.label("Working")
+                    return True
+                if looked.verdict == "wrong_target" and self.redirects < MAX_REDIRECTS:
+                    self.redirects += 1
+                    self.redirect = looked.say or "it would act in the wrong place"
+                    await s.label("Working")
+                    return False
+                say = looked.say
         approved = await s.request(
             key,
             "confirm.request",
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=(f"{say}\n\n" if say else "") + what + held,
             countdown_s=60,
-            **extra,
         )
         await s.label("Working")
         return approved is True
@@ -377,6 +437,8 @@ class WireSink(Executor):
 # the real pointer and keyboard are in play.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
+
+MAX_REDIRECTS = 2  # wrong places corrected per task before the user is asked
 
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
@@ -575,6 +637,14 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif redirect := getattr(self.gate, "redirect", ""):
+                # Aimed at the wrong place: not run, and the planner corrects it.
+                self.gate.redirect = ""
+                self.feedback.append(
+                    f"{cmd.raw} did NOT run, because it was aimed at the wrong place: {redirect} "
+                    "Nothing was sent. Clear any text you typed there, go to the right place, "
+                    "check its name on the screen, then try again."
+                )
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.

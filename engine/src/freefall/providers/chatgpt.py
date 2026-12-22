@@ -764,6 +764,9 @@ class ChatGPTProvider:
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
+        # Set for a question answered in text (safety/judge.py): no command
+        # tool and no instructions about it.
+        self.answer_only = False
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:
@@ -794,7 +797,7 @@ class ChatGPTProvider:
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": True,
-            "dynamicTools": [TOOL_SPEC],
+            "dynamicTools": [] if self.answer_only else [TOOL_SPEC],
             "config": {"web_search": "disabled"},
             "serviceName": "freefall",
         }
@@ -815,6 +818,8 @@ class ChatGPTProvider:
         self.timing = StreamTiming()
         client = await self._client()
         instructions, items = build_input(messages, images)
+        if self.answer_only:
+            instructions = instructions.removeprefix(TOOL_PREAMBLE)
         started = await client.request("thread/start", self._thread_params(instructions))
         thread_id = str(((started or {}).get("thread") or {}).get("id") or "")
         if not thread_id:

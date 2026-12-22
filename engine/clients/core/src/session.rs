@@ -644,13 +644,14 @@ impl<T: Transport> Client<T> {
         if self.stopped || !self.b.input.held().is_empty() {
             return Ok(false);
         }
-        let known = match check_focus {
-            Some("text") => self.b.ax.focus_takes_text(false),
-            Some("search") => self.b.ax.focus_takes_text(true),
-            _ => false,
-        };
-        if known {
-            return Ok(true);
+        if let Some(kind) = check_focus {
+            // The brain's own question, never shown: it asks again for the
+            // user when the answer is no.
+            return Ok(match kind {
+                "text" => self.b.ax.focus_takes_text(false),
+                "search" => self.b.ax.focus_takes_text(true),
+                _ => false,
+            });
         }
         let approved = self.confirmer.as_mut().is_some_and(|ask| ask(summary));
         if let Some(monitor) = self.monitor.as_mut() {

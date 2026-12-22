@@ -293,7 +293,8 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
             }
             // Refused (or no answer, or its window went away): the task ends.
             Some(BrainEvent::ConfirmRequest(r))
-                if c.log.last().is_some_and(|l| l.starts_with("confirm false")) =>
+                if r.check_focus.is_none()
+                    && c.log.last().is_some_and(|l| l.starts_with("confirm false")) =>
             {
                 return Err(format!("Not allowed: {}", r.summary));
             }

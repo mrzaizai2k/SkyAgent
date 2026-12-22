@@ -142,6 +142,10 @@ _WINDOWS_START_LINE = "- Press win to open Start, ctrl+l"
 _WINDOWS_OPEN_LINES = """- To open an app, folder, web page or Settings page, always write open "...". Never look for it with the Start menu, search or a desktop icon.
 - A Settings page name is one of: background, colors, themes, lock screen, taskbar, personalization, display, night light, sound, notifications, power, storage, bluetooth, mouse, keyboard, wifi, network, vpn, apps, default apps, startup apps, language, date and time, windows update, about.
 - Opening something is only the first step. Keep going until the change the user asked for is really made and visible, then write done. Dark or light mode is on the colors page; the desktop wallpaper or its colour is on the background page.
+- If the app is already open, open "Name" brings its window forward: never start a second one unless the user asks for a new window (open "new Edge window").
+- To open a web page in a browser the user named, write the browser and the address: open "Edge https://www.facebook.com".
+- Before you type a message, read the name at the top of the open chat. If it is not exactly who the user named, search for that name first. "Myself" is the user's own chat: Saved Messages in Telegram, My Documents or Cloud của tôi in Zalo; never a group.
+- Send in its own turn, after a screenshot shows the right chat name and the right text. Write done only when the latest screenshot shows the result in the right place.
 - Use ctrl+l"""
 WINDOWS_OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Notepad", open "Downloads")\n'
