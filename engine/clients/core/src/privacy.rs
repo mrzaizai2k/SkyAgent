@@ -211,6 +211,9 @@ pub struct AxNode {
     /// `dialog` of every element under it, as on macOS: the gate reads an OK
     /// button under "Delete Report 12? This cannot be undone." as a delete.
     pub dialog: bool,
+    /// Has the keyboard; the chosen item of its list or tab bar.
+    pub focused: bool,
+    pub selected: bool,
     pub children: Vec<AxNode>,
 }
 
@@ -257,16 +260,17 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
     out.join(" ").chars().take(DIALOG_LIMIT).collect()
 }
 
-pub const MAX_ELEMENTS: usize = 150;
+pub const MAX_ELEMENTS: usize = 600;
 const CONTROLS: [&str; 13] = [
     "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider", "document",
     "terminal",
 ];
-const CONTENT: [&str; 2] = ["text", "image"];
+/// A window is listed for its title: it tells which chat or page is open.
+const CONTENT: [&str; 3] = ["text", "image", "window"];
 
 /// Build the numbered element table of the bound target: enabled controls,
 /// then disabled ones, then text and images, each in reading order; at most
-/// 150 (`truncated` when more). Nodes of other processes, secure fields and
+/// 600 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
     type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
@@ -315,10 +319,13 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             value: n.value.clone(),
             enabled: (!n.enabled).then_some(false),
             dialog,
-            x: n.rect[0],
-            y: n.rect[1],
-            w: n.rect[2],
-            h: n.rect[3],
+            focused: n.focused.then_some(true),
+            selected: n.selected.then_some(true),
+            x: n.rect[0].max(if n.role == "window" { 0 } else { i64::MIN }),
+            y: n.rect[1].max(if n.role == "window" { 0 } else { i64::MIN }),
+            // A point, so that no click counts as one on the window itself.
+            w: if n.role == "window" { 1 } else { n.rect[2] },
+            h: if n.role == "window" { 1 } else { n.rect[3] },
         })
         .collect();
     (table, truncated)
@@ -444,6 +451,8 @@ mod tests {
 
     fn node(role: &str, title: &str, owner: TargetBinding, rect: [i64; 4]) -> AxNode {
         AxNode {
+            focused: false,
+            selected: false,
             role: role.into(),
             title: Some(title.into()),
             enabled: true,
@@ -485,7 +494,7 @@ mod tests {
             ]
         );
         assert!(!truncated);
-        let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
+        let many: Vec<AxNode> = (0..700).map(|i| node("button", "b", APP, [i % 400, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
     }

@@ -81,6 +81,119 @@ fn local_folder(name: &str) -> Option<String> {
     (matches!(kind, 2 | 3 | 5 | 6) && std::path::Path::new(name).is_dir()).then(|| name.to_string())
 }
 
+/// The folder a name most likely means, up to three levels under the folder it
+/// was looked for in: every word has to match, allowing a small typo or a
+/// word cut short ("fodler advance algo" is "Advanced Algorithm"). None when
+/// nothing or more than one fits, or when the search takes too long to be sure.
+fn near_folder(path: &str) -> Option<String> {
+    let (parent, wanted) = path.trim_end_matches('\\').rsplit_once('\\')?;
+    let parent = local_folder(&if parent.len() == 2 { format!("{parent}\\") } else { parent.to_string() })?;
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let wanted: Vec<String> = words(wanted).into_iter().filter(|w| near_word("folder", w).is_none()).collect();
+    if wanted.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
+        return None;
+    }
+    let end = Instant::now() + Duration::from_millis(500);
+    let mut level = vec![std::path::PathBuf::from(parent)];
+    let mut fits: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for dir in level {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if Instant::now() >= end {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let skip = name.starts_with(['.', '$']) || name == "node_modules" || name == "System Volume Information";
+                if skip || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if let Some(cost) = name_cost(&wanted, &words(&name)) {
+                    fits.push((cost, entry.path()));
+                }
+                next.push(entry.path());
+            }
+        }
+        level = next;
+    }
+    let best = fits.iter().map(|(c, _)| *c).min()?;
+    let mut top = fits.into_iter().filter(|(c, _)| *c == best).map(|(_, p)| p);
+    let first = top.next()?;
+    // A folder of the same name inside it is no second meaning.
+    top.all(|p| p.starts_with(&first)).then_some(())?;
+    local_folder(&first.to_string_lossy())
+}
+
+/// How far a folder's name is from the words asked for; None when a word is missing.
+fn name_cost(wanted: &[String], have: &[String]) -> Option<usize> {
+    let mut left: Vec<&String> = have.iter().collect();
+    let mut cost = 0;
+    for w in wanted {
+        let (i, c) = left.iter().enumerate().filter_map(|(i, h)| Some((i, near_word(h, w)?))).min_by_key(|x| x.1)?;
+        left.remove(i);
+        cost += c;
+    }
+    Some(cost * 2 + left.len())
+}
+
+/// 0: the same word; 1: it is cut short; 2: a small typo.
+fn near_word(have: &str, said: &str) -> Option<usize> {
+    let (a, b): (Vec<char>, Vec<char>) = (have.chars().collect(), said.chars().collect());
+    if a == b {
+        return Some(0);
+    }
+    if b.len() >= 3 && a.starts_with(&b) {
+        return Some(1);
+    }
+    let allowed = match b.len() {
+        0..=3 => return None,
+        4..=5 => 1,
+        _ => 2,
+    };
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut last = std::mem::replace(&mut row[0], i);
+        for j in 1..=b.len() {
+            let here = (last + usize::from(a[i - 1] != b[j - 1])).min(row[j] + 1).min(row[j - 1] + 1);
+            last = std::mem::replace(&mut row[j], here);
+        }
+    }
+    (row[b.len()] <= allowed).then_some(2)
+}
+
+/// `Windows dark mode` and `Windows light mode`: the two switches behind
+/// Settings > Colors, for Windows itself and for apps.
+fn theme(name: &str) -> Option<bool> {
+    match name.trim().to_lowercase().as_str() {
+        "windows light mode" => Some(true),
+        "windows dark mode" => Some(false),
+        _ => None,
+    }
+}
+
+fn set_theme(light: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
+    let on = u32::from(light);
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    // SAFETY: writes two numbers of this user's own settings, then tells the windows.
+    unsafe {
+        for value in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key, value, REG_DWORD.0, Some(&on as *const u32 as _), 4)
+                .ok()
+                .map_err(|e| format!("open: theme: {e}"))?;
+        }
+        let what: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        SendMessageTimeoutW(
+            HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(what.as_ptr() as isize), SMTO_ABORTIFHUNG, 100, None,
+        );
+    }
+    Ok(())
+}
+
 /// What a fixed name opens: (kind for `observed.open`, shell target).
 fn fixed(name: &str) -> Option<Result<(&'static str, String), String>> {
     let lower = name.trim().to_lowercase();
@@ -95,7 +208,8 @@ fn fixed(name: &str) -> Option<Result<(&'static str, String), String>> {
         });
     }
     if lower.contains([':', '\\', '/']) {
-        return Some(local_folder(name.trim()).map(|p| ("folder", p)).ok_or_else(|| "open_not_found".into()));
+        let found = local_folder(name.trim()).or_else(|| near_folder(name.trim()));
+        return Some(found.map(|p| ("folder", p)).ok_or_else(|| "open_not_found".into()));
     }
     FOLDERS
         .iter()
@@ -302,6 +416,9 @@ pub fn open_early(task: &str) {
 }
 
 fn launch(name: &str) -> Result<&'static str, String> {
+    if let Some(light) = theme(name) {
+        return set_theme(light).map(|_| "app");
+    }
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     let mut address = None;
     let (kind, target) = if let Some((exe, url)) = in_browser(name) {
@@ -406,6 +523,23 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_name_may_have_a_typo_or_be_cut_short() {
+        let dir = std::env::temp_dir().join(format!("skyagent-near-{}", std::process::id()));
+        for d in ["Study\\Advanced Algorithm", "Study\\Basic Algorithm", "Photos 2024", "Photos 2025"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let near = |name: &str| near_folder(&format!("{}\\{name}", dir.display()));
+        let got = near("fodler advance algo").unwrap();
+        assert!(got.ends_with("Study\\Advanced Algorithm"), "{got}");
+        assert_eq!(near("algorithm"), None, "two fit");
+        assert_eq!(near("photos"), None, "two fit");
+        assert_eq!(near("invoices"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(theme("Windows Dark Mode"), Some(false));
+        assert_eq!(theme("dark mode"), None);
+    }
+
+    #[test]
     fn an_open_window_is_matched_to_its_app() {
         assert!(is_window_of("Microsoft Edge", "MSEdge", "MSEdge.UserData.Default", "msedge.exe"));
         assert!(!is_window_of("Microsoft Edge", "MSEdge", "MSEdge._crx_abc.UserData", "msedge.exe"));
@@ -429,6 +563,15 @@ mod tests {
             let found = pick(&apps, name).map(|(shown, id)| (shown, running(shown, id).is_some()));
             println!("{name}: {found:?}");
         }
+    }
+
+    /// Looks a folder up on this PC; opens nothing.
+    #[test]
+    #[ignore = "reads folder names on this PC"]
+    fn finds_a_real_folder() {
+        let name = std::env::var("SKYAGENT_FOLDER").unwrap();
+        let t = Instant::now();
+        println!("found {:?} in {} ms", near_folder(&name), t.elapsed().as_millis());
     }
 
     /// Reads the real app list; opens nothing.

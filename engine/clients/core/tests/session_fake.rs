@@ -83,6 +83,8 @@ fn command(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> Vec<
 
 fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
     AxNode {
+        focused: false,
+        selected: false,
         role: "button".into(),
         title: Some(title.into()),
         enabled,
@@ -343,6 +345,8 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // a failed result with a reason, never dropped.
     let (mut c, mut brain, h) = session(Mode::Background, true);
     let field = AxNode {
+        focused: false,
+        selected: false,
         role: "field".into(),
         title: Some("Name".into()),
         enabled: true,

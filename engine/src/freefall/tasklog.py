@@ -27,6 +27,7 @@ class TaskLog:
         self.path: Path | None = None
         self._start = 0.0
         self._spent = {}
+        self._checks = [0, 0]
 
     def begin(self, title: str, model: str) -> None:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -36,6 +37,7 @@ class TaskLog:
         self.path = self.folder / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.log"
         self._start = time.monotonic()
         self._spent: dict[str, float] = {}
+        self._checks = [0, 0]
         self.line(f"TASK   {title}")
         self.line(f"MODEL  {model}")
 
@@ -74,7 +76,12 @@ class TaskLog:
                 + f"  ({f['steps']} looks, first press {f['first_press_ms'] or 0:.0f} ms)"
             )
         elif type_ == "check":
-            self.line(f"CHECK  {f['text']}")
+            text = f["text"]
+            if "seen in the picture" in text or "CANCELLED: expected" in text or (text.startswith("safety:")):
+                self._checks[0] += 1
+            elif "seen in the window" in text or "-> safe:" in text:
+                self._checks[1] += 1
+            self.line(f"CHECK  {text}")
         elif type_ == "task_start":
             if f.get("instant"):
                 self.line(f"INSTANT {f['instant']} (no AI)")
@@ -82,6 +89,7 @@ class TaskLog:
             total = time.monotonic() - self._start
             parts = self._spent | {"the rest": max(0.0, total - sum(self._spent.values()))}
             self.line("TIME   " + ", ".join(f"{k} {v:.1f}s" for k, v in parts.items()))
+            self.line(f"CHECKS {self._checks[0]} by the AI, {self._checks[1]} by Windows")
             self.line(f"END    {f['status']}: {f.get('error') or f.get('summary') or ''}")
         elif type_ in ("provider_error", "rejected", "turn_retry", "stream_diverged", "repeat_skipped", "done_check"):
             self.line(f"NOTE   {type_}: " + ", ".join(f"{k}={v}" for k, v in f.items()))

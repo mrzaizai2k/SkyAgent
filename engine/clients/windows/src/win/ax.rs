@@ -20,11 +20,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
@@ -129,11 +130,16 @@ const _: () = {
     assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
     assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
+    assert!(UIA_HasKeyboardFocusPropertyId.0 == property::HAS_KEYBOARD_FOCUS);
+    assert!(UIA_SelectionItemIsSelectedPropertyId.0 == property::IS_SELECTED);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
+/// Teams needs up to 0.7 s for its tree and an editor over 2 s.
+const BACKGROUND_READ: Duration = Duration::from_millis(2500);
+const ACTING_READ: Duration = Duration::from_millis(1500);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -160,6 +166,8 @@ pub struct WinAx {
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
+    /// Which processes are WebView2, asked once per read.
+    webviews: std::collections::HashMap<u32, bool>,
     last: Vec<UiaElement>,
 }
 
@@ -168,6 +176,7 @@ impl WinAx {
         &mut self,
         front: Foreground,
         mapping: Mapping,
+        limit: Duration,
     ) -> Result<(SyncSender<ActionRequest>, freefall_client_core::backend::TreeReply), String> {
         let worker = self.worker.get_or_insert_with(|| {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -178,7 +187,7 @@ impl WinAx {
         let (tx, action) = mpsc::sync_channel(1);
         worker
             .try_send(ReadRequest {
-                deadline: Instant::now() + Duration::from_millis(300),
+                deadline: Instant::now() + limit,
                 front,
                 mapping,
                 reply,
@@ -217,9 +226,23 @@ impl WinAx {
                 uia,
                 cache,
                 store: Vec::new(),
+                webviews: Default::default(),
                 last: Vec::new(),
             })
         }
+    }
+
+    /// Teams, To Do and others draw their page with Microsoft's WebView2, a
+    /// program of its own. Inside the window in front, its elements count as
+    /// that window's app. No other program's do.
+    fn app_of(&mut self, pid: u32) -> u32 {
+        let Some(f) = self.bound.filter(|f| f.owner.pid != pid) else {
+            return pid;
+        };
+        let page = *self.webviews.entry(pid).or_insert_with(|| {
+            probe::image_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\msedgewebview2.exe"))
+        });
+        if page { f.owner.pid } else { pid }
     }
 
     /// One cached element to the pure struct; its value read only when allowed.
@@ -250,10 +273,12 @@ impl WinAx {
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
-                process_id: e.CachedProcessId().unwrap_or(0) as u32,
+                process_id: self.app_of(e.CachedProcessId().unwrap_or(0) as u32),
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
                 is_dialog: cached_bool(e, property::IS_DIALOG),
                 is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
+                focused: cached_bool(e, property::HAS_KEYBOARD_FOCUS),
+                selected: cached_bool(e, property::IS_SELECTED),
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect: [
                     r.left as i64,
@@ -264,7 +289,9 @@ impl WinAx {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if self.bound.is_none_or(|f| f.owner.pid == out.process_id)
+            // A field scrolled away is not in the table: its value would only cost time.
+            if out.rect[2] > 0
+                && self.bound.is_none_or(|f| f.owner.pid == out.process_id)
                 && uia::reads_value(control_type, is_password, under_password)
                 && e.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -347,14 +374,15 @@ impl Accessibility for WinAx {
         mapping: Mapping,
     ) -> Option<freefall_client_core::backend::TreeReply> {
         // Drop the action channel: a speculative read can never act.
-        self.begin_read(front, mapping).ok().map(|(_, rx)| rx)
+        // Nobody waits for it, so a big app gets the time it needs.
+        self.begin_read(front, mapping, BACKGROUND_READ).ok().map(|(_, rx)| rx)
     }
 
     fn front_tree(&mut self, front: Foreground, mapping: Mapping, acting: bool) -> Result<Vec<AxNode>, String> {
         self.pending = None;
-        let (tx, rx) = self.begin_read(front, mapping)?;
+        let (tx, rx) = self.begin_read(front, mapping, ACTING_READ)?;
         let tree = rx
-            .recv_timeout(Duration::from_millis(300))
+            .recv_timeout(ACTING_READ)
             .map_err(|_| "stale_target")??;
         if acting {
             self.pending = Some(tx);
@@ -386,8 +414,44 @@ impl Accessibility for WinAx {
         }
     }
 
+    fn focus_holds(&mut self, text: &str) -> bool {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let want = flat(text);
+        if want.is_empty() || !self.focus_takes_text(false) {
+            return false;
+        }
+        // SAFETY: reads on the focused element, checked again for a password.
+        unsafe {
+            let Ok(e) = self.uia.GetFocusedElement() else {
+                return false;
+            };
+            if e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                return false;
+            }
+            let role = e.CurrentControlType().map(|c| uia::role(c.0)).unwrap_or("");
+            let names = [e.CurrentName(), e.CurrentAutomationId(), e.CurrentHelpText()]
+                .map(|n| n.map(|n| n.to_string().to_lowercase()).unwrap_or_default());
+            if !uia::is_message_box(role, &names) {
+                return false;
+            }
+            let value = e
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentValue())
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if flat(&value).contains(&want) {
+                return true;
+            }
+            e.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .and_then(|p| p.DocumentRange())
+                .and_then(|r| r.GetText(8000))
+                .is_ok_and(|t| flat(&t.to_string()).contains(&want))
+        }
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
+        self.webviews.clear();
         self.last.clear();
         if target.pid == std::process::id() || probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
@@ -505,5 +569,48 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts and times only; no name is printed and nothing is pressed.
+    #[test]
+    #[ignore = "reads the windows open on this PC"]
+    fn times_reading_the_open_windows() {
+        crate::win::init().unwrap();
+        for w in probe::raw_windows() {
+            let h = probe::hwnd(w.hwnd);
+            if !w.visible || w.cloaked || w.tool || probe::title(w.hwnd).is_empty() {
+                continue;
+            }
+            let (pid, root) = probe::owner_of(h);
+            let Some(start_time) = probe::start_time(pid) else { continue };
+            let exe = probe::image_path(pid).unwrap_or_default();
+            let mut ax = WinAx::new(false).unwrap();
+            ax.bound = Some(Foreground {
+                window: w.hwnd,
+                root,
+                owner: TargetBinding { pid, start_time },
+                bounds: [0.; 4],
+            });
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                ax.store.clear();
+                let t = Instant::now();
+                // SAFETY: a read of one window's tree.
+                let Ok(tree) = (unsafe { ax.uia.ElementFromHandleBuildCache(probe::hwnd(root), &ax.cache) }) else { continue };
+                let got = t.elapsed().as_millis();
+                let Ok(mut e) = ax.read(&tree, false, 0) else { continue };
+                map_rects(&mut e, [-4000., -4000., 12000., 9000.], [12000, 9000]);
+                let node = uia::to_ax(&e, &|p| (p == pid).then_some(start_time));
+                let (table, _) =
+                    freefall_client_core::privacy::element_table(&[node], TargetBinding { pid, start_time }, [12000, 9000]);
+                took.push(format!("{got}+{} ms/{}", t.elapsed().as_millis() - got, table.len()));
+            }
+            println!("{:28} {}", exe.rsplit('\\').next().unwrap_or(""), took.join("  "));
+        }
     }
 }

@@ -69,6 +69,9 @@ pub mod property {
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
+    pub const HAS_KEYBOARD_FOCUS: i32 = 30008;
+    /// SelectionItemPattern.IsSelected.
+    pub const IS_SELECTED: i32 = 30079;
 
     pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
@@ -83,7 +86,7 @@ pub mod property {
 
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
-    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+    pub const DIALOG: [i32; 5] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG, HAS_KEYBOARD_FOCUS, IS_SELECTED];
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -115,8 +118,22 @@ pub fn takes_text(role: &str, editable: bool, names: &[String], search: bool) ->
     if !search {
         return text;
     }
-    let words = ["search", "address", "omnibox", "tìm kiếm", "địa chỉ"];
+    // Adding to one's own to-do list sends nothing either.
+    let words = ["search", "address", "omnibox", "tìm kiếm", "địa chỉ", "add a task", "thêm tác vụ"];
     text && role != "document" && names.iter().any(|n| words.iter().any(|w| n.contains(w)))
+}
+
+/// A box for a message, a comment, a task or a search, by its own name. Return
+/// in it does what the user asked for. Never a console, a command box or an
+/// address bar, where Return can run something.
+pub fn is_message_box(role: &str, names: &[String]) -> bool {
+    let has = |words: &[&str]| names.iter().any(|n| words.iter().any(|w| n.contains(w)));
+    matches!(role, "field" | "combobox")
+        && !has(&["terminal", "console", "command", "prompt", "run", "address", "địa chỉ", "password", "mật khẩu"])
+        && has(&[
+            "message", "chat", "reply", "comment", "add a task", "search", "tin nhắn", "nhắn tin", "trả lời", "bình luận",
+            "thêm tác vụ", "tìm kiếm",
+        ])
 }
 
 /// A field value as the table holds it: at most MAX_VALUE_CHARS characters.
@@ -161,6 +178,8 @@ pub struct UiaElement {
     pub is_dialog: bool,
     /// UIA_WindowIsModalPropertyId.
     pub is_modal: bool,
+    pub focused: bool,
+    pub selected: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -187,6 +206,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        focused: !e.is_password && e.focused,
+        selected: !e.is_password && e.selected,
         children: if e.is_password {
             Vec::new()
         } else {
@@ -338,6 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn return_is_ordinary_only_in_a_named_message_box() {
+        let n = |s: &str| [s.to_string(), String::new()];
+        for yes in ["message", "tin nhắn", "type a message to mom", "add a task", "search"] {
+            assert!(is_message_box("field", &n(yes)), "{yes}");
+        }
+        for no in ["", "terminal input", "command prompt", "address and search bar", "run", "chat password"] {
+            assert!(!is_message_box("field", &n(no)), "{no}");
+        }
+        assert!(!is_message_box("document", &n("message")));
+    }
+
+    #[test]
     fn a_document_is_not_a_text_field() {
         // The brain treats "field" as a text field that keeps focus; a
         // Document is a whole web page or document.
@@ -377,7 +410,10 @@ mod tests {
             .iter()
             .map(|e| (e.role.as_str(), e.title.clone().unwrap()))
             .collect();
-        assert_eq!(names, vec![("field", "User".to_string()), ("button", "OK".to_string())]);
+        assert_eq!(
+            names,
+            vec![("field", "User".to_string()), ("button", "OK".to_string()), ("window", "Sign in".to_string())]
+        );
         assert_eq!(role(control::SPLIT_BUTTON), "button");
         assert_eq!(role(12345), "group");
     }

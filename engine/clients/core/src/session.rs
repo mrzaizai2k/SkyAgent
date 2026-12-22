@@ -144,6 +144,7 @@ struct TaskCapture {
     after_action: bool,
     stable_from: u32,
     read: Option<Instant>,
+    acted: Option<Instant>,
     pending: Option<PendingTree>,
 }
 
@@ -369,7 +370,7 @@ impl<T: Transport> Client<T> {
         };
         self.capture.stable_from = self.seq + 1;
         let rows = privacy::element_table(&tree, job.front.owner, job.size);
-        // Only identical intervening frames in the same foreground survive.
+        // Every picture of the same window since the read began.
         for seq in job.seq..=self.seq {
             self.send_table(seq, job.size, rows.clone())?;
         }
@@ -380,19 +381,25 @@ impl<T: Transport> Client<T> {
         let state = &mut self.capture;
         let switched = self.seq == self.generation;
         if changed || switched {
+            // A page that keeps moving still gets its names: the read goes on
+            // and its table counts for the pictures since it started. A line
+            // by element re-reads the element before it acts.
             state.stable_from = self.seq;
-            if state.pending.take().is_some() {
-                state.after_action = true;
+            if switched {
+                if state.pending.take().is_some() {
+                    state.after_action = true;
+                }
+                self.last_table = None;
             }
             state.dirty = true;
-            self.last_table = None;
         }
         let Some(f) = front else { return Ok(()) };
         if !state.pointer
             && state.pending.is_none()
             && (switched
                 || state.read.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                || (state.after_action && !changed))
+                || (state.after_action && (!changed || state.acted.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))))
+                || (state.dirty && !changed && state.read.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))))
         {
             if let Some(reply) = self.b.ax.request_tree(f, mapping) {
                 state.pending = Some(PendingTree {
@@ -701,6 +708,7 @@ impl<T: Transport> Client<T> {
                 self.capture.pending = None;
                 self.capture.dirty = true;
                 self.capture.after_action = true;
+                self.capture.acted = Some(Instant::now());
                 self.capture.stable_from = self.seq + 1;
                 self.capture.quiet = 0;
                 std::thread::sleep(Duration::from_millis(32));
@@ -890,6 +898,8 @@ impl<T: Transport> Client<T> {
             return Ok(match kind {
                 "text" => self.b.ax.focus_takes_text(false),
                 "search" => self.b.ax.focus_takes_text(true),
+                // The text just typed is in the box that has the keyboard.
+                "typed" => self.b.ax.focus_holds(summary),
                 _ => false,
             });
         }

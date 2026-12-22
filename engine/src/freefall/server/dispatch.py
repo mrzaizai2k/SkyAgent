@@ -21,7 +21,8 @@ from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..safety.judge import ALWAYS_ASK, judge
 from ..tasks.routines import Recording
-from .steer import STEER_VERBS, Steering
+from ..tasklog import TaskLog
+from .steer import STEER_VERBS, Steering, message_box
 
 
 def target(cmd, frame):
@@ -146,6 +147,7 @@ class WireGate(SafetyGate):
         self.line = session.typed_line
         self.redirect = ""  # why the last step was aimed at the wrong place
         self.redirects = 0
+        self.typed = ""  # set by the brain while the place it was typed in is checked
         self.judge_provider = None
         if live and os.environ.get("SKYAGENT_JUDGE") == "1":
             from ..providers import get_provider
@@ -183,11 +185,22 @@ class WireGate(SafetyGate):
         if verdict.reason != "the focused element is unknown" or self.held_keys() or self.mouse_held():
             return False
         if cmd.verb == "type" and all(ch.isprintable() for ch in cmd.args["text"]):
-            kind = "text"
-        elif cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
-            kind = "search"
-        else:
+            return await self.box("text", cmd.raw)
+        if cmd.verb != "press" or set(cmd.args["keys"]) != {"return"}:
             return False
+        if await self.box("search", cmd.raw):
+            return True
+        # The chat or page was checked first, and the text just typed is in a
+        # message box there: Return sends what the user asked for.
+        if self.typed and await self.box("typed", self.typed[-300:]):
+            if telemetry := getattr(self.s, "telemetry", None):
+                telemetry.event("check", text="press return -> safe: Windows shows the typed text in the message box")
+            return True
+        return False
+
+    async def box(self, kind: str, summary: str) -> bool:
+        """What Windows says about the box that has the keyboard. Answered by
+        the app itself; the user sees nothing."""
         key = uuid.uuid4().hex
         return (
             await self.s.request(
@@ -196,7 +209,7 @@ class WireGate(SafetyGate):
                 5,
                 confirm_id=key,
                 cmd_id=self.s.cmd_id,
-                summary=cmd.raw,
+                summary=summary,
                 countdown_s=5,
                 check_focus=kind,
             )
@@ -217,6 +230,7 @@ class WireGate(SafetyGate):
             reason=verdict.reason,
             frame=s.ring.newest(),
             taught=store.rules_text() if (store := s.learned()) else "",
+            before=next((q for q, _, user in reversed(s.history) if user), "") if getattr(s, "follows_up", False) else "",
         )
         if telemetry := getattr(s, "telemetry", None):
             telemetry.event("check", text=f"safety: {step} -> {judged.verdict}: {judged.say} (why: {verdict.reason})")
@@ -492,6 +506,7 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+MAX_MISSES = 5  # the same where each one leads to a new plan
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -613,15 +628,36 @@ class SessionBrain(Steering, Brain):
             el["dialog"] = context
         return el
 
+    async def _click_on(self, el, cmd, timing, into_box=False):
+        f = self.ring.newest()
+        line = f"click {el['x'] + el['w'] // 2} {el['y'] + el['h'] // 2}"
+        sub = parse_line(line, width=f.width, height=f.height, elements=self.table)
+        if not isinstance(sub, Command):
+            return
+        sub.args["foreground_only"], sub.args["into_box"] = True, into_box
+        now = self.clock.now()
+        await self._dispatch(sub, ActionTiming(timing.turn, cmd.index, line, line_start_t=now, line_done_t=now), f)
+
+    async def _into_message_box(self, cmd, timing):
+        """Text typed while nothing has the keyboard is lost. When Windows says
+        no box is selected and the window has one message box, click it first."""
+        _, table = await self._fresh_table()
+        el = message_box(table)
+        if el is None or el.get("focused") or await self.gate.box("text", "type"):
+            return
+        self._log("check", text="no box has the keyboard, clicking the message box first")
+        self.table = table
+        await self._click_on(el, cmd, timing, into_box=True)
+
     async def _retry_miss(self, frame):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("target missed")
-        if self._recoveries >= MAX_RECOVERIES:
-            self.killswitch.trigger("target missed after two retries")
+        if self._recoveries >= (MAX_MISSES if self.steering else MAX_RECOVERIES):
+            self.killswitch.trigger("target missed too often" if self.steering else "target missed after two retries")
             return
         self._recoveries += 1
-        if self._recoveries >= 2:
+        if self._recoveries == 2:
             self.use_strong("two misses in a row")
         self.feedback.append("Target missed or changed. Check the fresh frame and retry this step.")
         if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
@@ -629,6 +665,8 @@ class SessionBrain(Steering, Brain):
 
     def _finish_timing(self, timing):
         super()._finish_timing(timing)
+        if not isinstance(self.telemetry, TaskLog):
+            return  # steps are for SkyAgent's own log, which hides typed text
         x = timing.extra
         start, end = timing.line_done_t, timing.dispatched_t
         self._log(
@@ -677,6 +715,12 @@ class SessionBrain(Steering, Brain):
                 "If the result is visible in the right place, reply with done alone; otherwise continue."
             )
             return
+        if cmd.verb == "type" and self.steering and cmd.args.get("el") is None:
+            await self._into_message_box(cmd, timing)
+            if self._stopping() or self._refused_turn:
+                self._not_run(cmd)
+                return
+        self.gate.typed = self._typed if self._placed else ""
         if cmd.verb in MUTATING:
             frame = await self._key_frame(cmd, frame)
             await self.remember_screen()
@@ -738,6 +782,16 @@ class SessionBrain(Steering, Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if (
+            self.steering and cmd.verb == "press" and cmd.args.get("el") is not None
+            and str(error).startswith("uia: act:") and self.table is not None
+            and (el := self.table.get(cmd.args["el"])) is not None
+        ):
+            # The app refused to have it pressed by name: click it instead.
+            self._log("check", text=f"{cmd.raw} refused by the app, clicking its position")
+            return await self._click_on(el, cmd, timing)
+        if self.steering and error and str(error).startswith(("uia:", "bad_command", "element_disabled")):
+            return await self._retry_miss(frame)
         if error == "no_frame_mapping":
             error = "stale_target"  # planned from a picture the client no longer keeps
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):

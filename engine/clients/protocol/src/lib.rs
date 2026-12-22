@@ -297,6 +297,12 @@ pub struct AxElement {
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The element has the keyboard, or is the chosen item of its list, tab
+    /// bar or switch; omitted when not, or when the app does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
     pub x: i64,
     pub y: i64,
     pub w: i64,

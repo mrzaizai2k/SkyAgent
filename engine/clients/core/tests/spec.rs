@@ -164,6 +164,8 @@ fn client_payloads_fit_the_spec() {
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
     let node = AxNode {
+        focused: false,
+        selected: false,
         role: "button".into(),
         title: Some("Go".into()),
         enabled: false,
@@ -229,6 +231,8 @@ fn every_brain_example_parses() {
 fn dialog_tree() -> Vec<AxNode> {
     let me = TargetBinding { pid: 1, start_time: 2 };
     let node = |role: &str, title: &str, rect: [i64; 4], children: Vec<AxNode>| AxNode {
+        focused: false,
+        selected: false,
         role: role.into(),
         title: Some(title.into()),
         enabled: true,

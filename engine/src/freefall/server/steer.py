@@ -17,9 +17,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import unicodedata
+from collections import Counter
 
 from ..commands import Command, element_name, parse_line, quote
-from ..elements import ACTIONABLE
+from ..elements import ACTIONABLE, TEXT_FIELDS
 from ..providers.base import Message
 
 STEER_VERBS = {"tap", "expect", "hard"}
@@ -46,16 +48,106 @@ def _norm(text) -> str:
     return " ".join(str(text or "").casefold().split())
 
 
-def find_named(table, name: str) -> tuple[int | None, int]:
+# `FA AI chat open, name at the top` asks for the chat "FA AI".
+_OPEN_PLACE = re.compile(r"^(.{2,}?)\s+(?:(?:group|chat|page|window|conversation|folder|app|tab)\s+)+(?:is\s+)?(?:open|visible|shown)\b", re.I)
+_MESSAGE_BOX = re.compile(r"\b(message|reply|comment|add a task)\b|tin nhắn|trả lời|bình luận|thêm tác vụ", re.I)
+
+
+def place_of(expected: str) -> str:
+    """The name in an `expect` line, without words that only describe it."""
+    m = _OPEN_PLACE.match(expected)
+    return _norm(m[1] if m else expected).strip("\"'“” ")
+
+
+_MYSELF = re.compile(r"\b(myself|me|mình|tôi|bản thân)\b", re.I)
+_MY_CHATS = ("saved messages", "tin nhắn đã lưu", "my documents", "cloud của tôi")
+
+
+def _plain(text: str) -> list[str]:
+    folded = unicodedata.normalize("NFD", _norm(text).replace("đ", "d"))
+    return re.findall(r"\w+", "".join(c for c in folded if not unicodedata.combining(c)))
+
+
+def named_by_user(place: str, task: str) -> bool:
+    """The chat or page an `expect` proved is one the user's own words name:
+    only then may a message go out there without another look."""
+    words, said = _plain(place), set(_plain(task))
+    if not words or _MESSAGE_BOX.search(place):
+        return False
+    return all(w in said for w in words) or (place in _MY_CHATS and bool(_MYSELF.search(task)))
+
+
+def times_shown(table, want: str) -> int:
+    """How often exactly this text stands on screen, text boxes aside."""
+    return sum(
+        el["role"] not in TEXT_FIELDS and _norm(element_name(el)) == want
+        for el in (table.elements.values() if table else ())
+    )
+
+
+def in_header(table, want: str, tapped, height: int) -> bool:
+    """The name stands at the top of the window, away from the row that was
+    pressed (a tooltip or the row itself proves nothing)."""
+    return any(
+        el["role"] not in TEXT_FIELDS and _norm(element_name(el)) == want
+        and el["y"] < height * 0.25 and abs(el["y"] - tapped[1]) > 60 and on_side(el, tapped)
+        for el in table.elements.values()
+    )
+
+
+def on_side(el, tapped) -> bool:
+    return abs(el["x"] - tapped[0]) > 100
+
+
+def open_now(table, titles_only: bool = False) -> set[str]:
+    """What Windows itself says is open or chosen: window titles, selected
+    items and the value of closed lists. Not names that are merely listed."""
+    out = set()
+    for el in table.elements.values() if table else ():
+        if el["role"] in ("window", "AXWindow") or (el.get("selected") and not titles_only):
+            out.add(_norm(element_name(el)))
+        elif not titles_only and el["role"] in ("combobox", "AXComboBox", "AXPopUpButton"):
+            out.add(_norm(el.get("value")))
+    return out - {""}
+
+
+def on_page(table, el) -> bool:
+    """Inside the web page, not on the browser's own bars (a bookmark)."""
+    x, y = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
+    return any(
+        d["role"] == "document" and d["x"] <= x < d["x"] + d["w"] and d["y"] <= y < d["y"] + d["h"]
+        for d in table.elements.values()
+    )
+
+
+def message_box(table) -> dict | None:
+    """The one text field on screen that is for writing a message."""
+    found = [
+        el for el in (table.elements.values() if table else ())
+        if el["role"] in TEXT_FIELDS and el.get("enabled") is not False and _MESSAGE_BOX.search(element_name(el))
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def find_named(table, name: str, failed: frozenset = frozenset()) -> tuple[int | None, int]:
     """(element number, how many matched). Exact names first, then a name that
     starts with it ("Saved Messages, 14:02, hi"). Something in an open menu or
-    dialog wins over what is behind it."""
+    dialog wins over what is behind it, and the web page over the browser's
+    bookmarks. `failed`: places already pressed in vain, taken only when
+    there is no other."""
     want = _norm(name)
     items = [
         (n, el, _norm(element_name(el)))
         for n, el in (table.elements.items() if table else ())
-        if el.get("enabled") is not False and element_name(el)
+        if el.get("enabled") is not False and element_name(el) and el["role"] not in ("window", "document")
     ]
+    fits_any = [i for i in items if i[2] == want or i[2].startswith((want + " ", want + ","))]
+    page = {n for n, el, _ in fits_any if on_page(table, el)}
+    if page:
+        items = [i for i in items if i[0] in page]
+    if fresh := [i for i in items if (i[1]["x"], i[1]["y"]) not in failed]:
+        if any(i in fits_any for i in fresh):
+            items = fresh
     for fits in (lambda have: have == want, lambda have: have.startswith(want + " ") or have.startswith(want + ",")):
         found = [(n, el) for n, el, have in items if fits(have)]
         for narrower in (lambda el: el.get("layer"), lambda el: el["role"] in ACTIONABLE):
@@ -125,6 +217,13 @@ class Steering:
     _loading = False
     _seen = None  # the picture the last passed `expect` was read from
     _before_front = None
+    _was_open: set[str] = frozenset()  # open_now() before the last action
+    _was_shown: Counter = Counter()  # texts on screen before the last action
+    _keys_last = False  # the last action typed or pressed a key
+    _tapped = None  # where the last tap by name went
+    _failed: frozenset = frozenset()
+    _typed = ""  # typed since the place was checked, into one box
+    _placed = False  # an expect held, and nothing since left that place
     _last_did = ""
 
     # --------------------------------------------------------------- helpers
@@ -140,10 +239,20 @@ class Steering:
             # Names are read once the screen rests, so they may belong to a
             # newer picture than the one we started from.
             f = self.ring.newest() or f
-            table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.15)
+            table = await self.elements.wait_for(f.seq, f.width, f.height, 0.15, self._since(f, after))
             if self.clock.now() >= end or self._stopping():
                 break
         return f, table
+
+    def _since(self, f, after=None) -> int | None:
+        """The first picture whose names may stand in for `f`: of the same
+        window, and newer than our last action."""
+        front = f.meta.get("foreground")
+        if not front:
+            return None
+        after = self._last_dispatch_t if after is None else after
+        newer = [x.seq for x in self.ring.frames() if after is None or x.t > after]
+        return max(front[0], min(newer)) if newer else None
 
     def _log_check(self, text: str) -> None:
         self._log("check", text=text)
@@ -158,6 +267,11 @@ class Steering:
         """An acting line ran: what follows was planned before its effect."""
         self._unchecked = True
         self._last_did = cmd.raw
+        self._keys_last = cmd.verb in ("type", "press") and cmd.args.get("el") is None
+        if cmd.verb == "type" and self._placed:
+            self._typed = "" if "\n" in cmd.args["text"] else self._typed + cmd.args["text"]
+        elif not (cmd.verb == "click" and cmd.args.get("into_box")):
+            self._typed, self._placed = "", False
         self._loading = cmd.verb == "open" or (cmd.verb == "press" and "return" in cmd.args.get("keys", ()))
 
     async def remember_screen(self) -> None:
@@ -165,6 +279,10 @@ class Steering:
         what is new from what was there all along (a chat in the list)."""
         t = self.elements.latest if self.elements is not None else None
         self._before = names_in(t) if t else None
+        self._was_open = open_now(t)
+        self._was_shown = Counter(
+            _norm(element_name(el)) for el in (t.elements.values() if t else ()) if el["role"] not in TEXT_FIELDS
+        )
         f = self.ring.newest()
         self._before_front = f.meta.get("foreground") if f is not None else None
 
@@ -182,7 +300,7 @@ class Steering:
         name = cmd.args["text"]
         f, table = await self._fresh_table()
         f = f or frame
-        n, count = find_named(table, name)
+        n, count = find_named(table, name, self._failed)
         end = self.clock.now() + 1.2
         while not count and self.elements is not None and self.clock.now() < end and not self._stopping():
             if self._quiet_for() >= REST_S and table is not None:
@@ -191,9 +309,11 @@ class Steering:
             f2, table2 = await self._fresh_table()
             if table2 is not None:
                 f, table = f2 or f, table2
-                n, count = find_named(table, name)
+                n, count = find_named(table, name, self._failed)
+        self._tapped = None
         if n is not None:
             el = table.elements[n]
+            self._tapped = (el["x"], el["y"], name)
             self.table = table
             if el["role"] in PRESSED:
                 line = f"press #{n}"
@@ -240,8 +360,11 @@ class Steering:
         picture as soon as it rests, and again when it changed after a "no"."""
         want, before = _norm(cmd.args["text"]), self._before
         began, after = self.clock.now(), self._last_dispatch_t
-        limit = LOADING_S if self._loading else EXPECT_S
-        rest = 1.5 if self._loading else REST_S
+        place = place_of(cmd.args["text"])
+        asked = cmd.args.get("s")  # an answer that takes long
+        limit = asked or (LOADING_S if self._loading else EXPECT_S)
+        rest = limit if asked else 1.5 if self._loading else REST_S
+        max_looks, next_look = (asked // 3 + 2 if asked else MAX_LOOKS), 0.0
         f = self.ring.newest()
         if after is not None and (f is None or f.t <= after):
             f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
@@ -254,7 +377,20 @@ class Steering:
                 f, gone = self.ring.newest() or f, self.clock.now() - began
                 table = None
                 if self.elements is not None and f is not None:
-                    table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.02)
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, 0.02, self._since(f, after))
+                same = f is not None and f.meta.get("foreground") == self._before_front
+                facts = open_now(table) - self._was_open if same else open_now(table, titles_only=True)
+                whole = re.compile(rf"(?<!\w){re.escape(place)}(?!\w)")
+                sent = same and self._keys_last and times_shown(table, want) > self._was_shown.get(want, 0)
+                opened = (
+                    same and table is not None and self._tapped is not None and self._last_did == f"tap {quote(self._tapped[2])}"
+                    and _norm(self._tapped[2]) == place and times_shown(table, place) > self._was_shown.get(place, 0)
+                    and in_header(table, place, self._tapped, f.height)
+                )
+                if sent or opened or (len(place) > 2 and any(whole.search(name) for name in facts)):
+                    # The window's own title, an item that became chosen, or
+                    # the text sent a moment ago, now standing there once more.
+                    return self._passed(cmd, timing, "seen in the window", f)
                 if any(want in name for name in names_in(table)):
                     # New since the last action: it is what the action brought.
                     # A name that was there before proves nothing (a chat in the
@@ -274,12 +410,16 @@ class Steering:
                         return self._passed(cmd, timing, "seen in the picture", shown)
                 if looking is None:
                     fresh = shown is None or (f is not None and f.jpeg != shown.jpeg)
-                    if shown is not None and (gone >= limit or looks >= MAX_LOOKS):
+                    if shown is not None and (gone >= limit or looks >= max_looks):
                         break
                     if shown is not None and not fresh and self._quiet_for() >= rest:
                         break
-                    if fresh and (gone >= 0.4 or self._quiet_for() >= 0.2):
+                    # Windows' names come first where the app gives them.
+                    named = table is not None or self.elements is None or self.elements.latest is None or gone >= 0.7
+                    settled = gone >= 0.4 or self._quiet_for() >= 0.2
+                    if fresh and named and settled and gone >= next_look:
                         shown, looks = f, looks + 1
+                        next_look = gone + (3.0 if asked else 0.0)
                         looking = asyncio.create_task(
                             look(
                                 self.gate.judge_provider, task=self.task, did=self._last_did,
@@ -296,6 +436,8 @@ class Steering:
 
     def _passed(self, cmd, timing, how: str, frame=None) -> None:
         self._unchecked = False
+        self._placed = named_by_user(place_of(cmd.args["text"]), self.task or "")
+        self._failed = frozenset()
         self._seen = frame
         self._log_check(f"{cmd.raw} -> {how}")
         self._steered(cmd, timing, "yes")
@@ -325,6 +467,9 @@ class Steering:
     async def new_plan(self, cmd, timing, why: str, unsure: bool = False) -> None:
         self._steered(cmd, timing, "no: " + why)
         self._end_plan("plan changed")
+        self._placed, self._typed = False, ""
+        if self._tapped:
+            self._failed |= {self._tapped[:2]}
         self.plans += 1
         self._log_check(f"PLAN {self.plans} CANCELLED: {why}")
         for event in self.executor.release_all() or ():
@@ -355,8 +500,10 @@ tap "Saved Messages"      (press the button, link, chat, tab or field with that 
 expect "Saved Messages"   (wait until that is open or visible in the right place; if it is not, the rest of your plan is cancelled and you plan again)
 - Write every step you can already name in one reply, not one step per reply. Each line runs as soon as you finish it.
 - #N and X Y are only valid for the current screenshot. After a line that changes the screen, use tap "name", keys and type.
-- Never write wait: tap and expect already wait for the screen.
-- In expect, prefer a short name exactly as the screen will show it (a title, a heading, a button). It is checked at once.
+- Never write wait: tap and expect already wait for the screen. For an answer or a page that takes long, write the seconds: expect "summary shown" 60
+- In expect, write only the name, exactly as the screen will show it (a chat's title, a heading, a button), with no words like "chat open". A name is checked at once; a description takes seconds.
+- Names in the element list are what is on screen: use them word for word in tap.
+- An icon in the browser's toolbar opens and closes its panel: press it once, then expect the panel. A panel that closed has lost its content.
 - Put expect after every open, and after going to another chat, page, window or menu. It names what proves you are there: the chat's title, the page heading.
 - Always put expect right before you type into or send something from a place you just went to.
 - To find a chat, contact or file, prefer its search: open the app, press ctrl+k or ctrl+f if it has one, type the name, then tap the result.
@@ -366,10 +513,10 @@ Example for "send hi to myself on Telegram", with the desktop on screen:
 open "Telegram"
 expect "Telegram"
 tap "Saved Messages"
-expect "Saved Messages chat open, name at the top"
+expect "Saved Messages"
 type "hi"
 press return
-expect "hi as the last sent message in Saved Messages"
+expect "hi"
 done "Sent hi to Saved Messages"
 """
 

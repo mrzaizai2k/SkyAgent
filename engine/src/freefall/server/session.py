@@ -1470,6 +1470,7 @@ class Session:
         client acknowledgements as a model's lines; no model is called."""
         b = None
         status = "stopped"
+        handed_over = False  # the planner writes the end of the log then
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -1490,6 +1491,7 @@ class Session:
                     and str(failed[0].extra.get("error")).startswith("open_not_found")
                 ):
                     # No such app or folder by that exact name: the planner looks for it.
+                    handed_over = True
                     return await self.plan(self.brain(planning=True), t)
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
@@ -1542,7 +1544,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
-            if self.telemetry:
+            if self.telemetry and not handed_over:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None

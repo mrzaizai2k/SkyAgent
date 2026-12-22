@@ -24,8 +24,9 @@ from typing import Any
 
 from .commands import element_name, element_role, quote
 
-MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
-MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
+PROMPT_ELEMENTS = 150  # what the prompt may carry
+MAX_ELEMENTS = 600  # kept for finding things by name; the client sends at most this many
+MAX_WIRE_ELEMENTS = 1200  # a table longer than this is refused outright
 MAX_TEXT = 200
 PROMPT_VALUE_CHARS = 60
 # help: the AX help text (tooltip); ancestor: the nearest named ancestor of an
@@ -56,6 +57,10 @@ ACTIONABLE = {
     "AXIncrementor",
     "AXColorWell",
 }
+# The same controls by the names the Windows and Linux clients send.
+_PLAIN = {"button", "checkbox", "radio", "menuitem", "link", "tab", "field", "combobox", "cell", "row", "slider"}
+ACTIONABLE |= _PLAIN
+TEXT_FIELDS = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
 def _printable_chars(text: str) -> Iterator[str]:
@@ -103,14 +108,24 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS) -> list[str]:
+    def lines(self, space: str = "pixels", limit: int = PROMPT_ELEMENTS) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
         The point is the element's centre in the coordinate space the model
         writes (pixels or the 0-1000 grid), so it can match ids to the image.
         """
         out = []
-        for n, el in list(self.elements.items())[:limit]:
+        shown = list(self.elements.items())
+        if len(shown) > limit:
+            # What tells where one is and where to type is never what is cut.
+            first = {
+                n for n, el in shown
+                if el["role"] in TEXT_FIELDS or el["role"] == "window" or el.get("layer") or el.get("focused") or el.get("selected")
+            }
+            first = set(sorted(first)[:limit])
+            rest = [n for n, _ in shown if n not in first][: limit - len(first)]
+            shown = [(n, el) for n, el in shown if n in first or n in set(rest)]
+        for n, el in shown:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
             if space == "norm1000":
                 cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
@@ -123,6 +138,10 @@ class ElementTable:
                 line += " = " + quote(value[:PROMPT_VALUE_CHARS])
             if el.get("enabled") is False:
                 line += " (disabled)"
+            if el.get("selected"):
+                line += " (selected)"
+            if el.get("focused"):
+                line += " (has the keyboard)"
             if el.get("layer"):
                 line += f" (in open {el['layer']})"
             out.append(f"{line} @{cx},{cy}")
@@ -178,6 +197,9 @@ def parse_table(data: dict) -> ElementTable:
                 el[k] = v
         if e.get("enabled") is False:
             el["enabled"] = False
+        for k in ("focused", "selected"):
+            if e.get(k) is True:
+                el[k] = True
         if e.get("layer") in LAYERS:
             el["layer"] = e["layer"]
         out[n] = el
@@ -246,9 +268,14 @@ class ElementStore:
             await self._replaced.wait()
         return self.latest
 
-    async def wait_for(self, seq: int, width: int, height: int, timeout: float | None = None) -> ElementTable | None:
+    async def wait_for(
+        self, seq: int, width: int, height: int, timeout: float | None = None, since: int | None = None
+    ) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one
-        read at or after frame `seq` when the newest is older."""
+        read at or after frame `seq` when the newest is older. `since`: the
+        first picture of the window in front; a table of that same window will
+        do when none fits `seq` exactly (a page that keeps moving). Lines by
+        element are re-read by the client before they act."""
         loop = asyncio.get_running_loop()
         # Owner capture may need a second identical observation (~150 ms)
         # before starting a bounded 300 ms foreground read.
@@ -270,5 +297,7 @@ class ElementStore:
                 break
         if self.exact:
             t = self._frames.get(seq)
+            if t is None and since is not None and self.latest is not None and self.latest.frame_seq >= since:
+                t = self.latest
             return t if t is not None and t.fits(width, height) else None
         return self.for_frame(width, height)

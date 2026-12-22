@@ -122,12 +122,12 @@ def test_table_privacy_and_validation():
         dict(payload(FIELD), frame=[0, 10]),
         dict(payload(FIELD), elements=[dict(FIELD, n="1")]),
         dict(payload(FIELD), elements=[FIELD, FIELD]),
-        dict(payload(FIELD), elements=[dict(FIELD, n=i) for i in range(1, 400)]),
+        dict(payload(FIELD), elements=[dict(FIELD, n=i) for i in range(1, 1400)]),
     ]:
         with pytest.raises(ValueError):
             parse_table(bad)
-    many = parse_table(dict(payload(), elements=[dict(FIELD, n=i) for i in range(1, 200)]))
-    assert len(many) == 150 and many.truncated
+    many = parse_table(dict(payload(), elements=[dict(FIELD, n=i) for i in range(1, 800)]))
+    assert len(many) == 600 and many.truncated and len(many.lines()) == 150
 
 
 def test_prompt_lists_elements_in_the_models_space():

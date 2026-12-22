@@ -231,6 +231,14 @@ _FOLDER_IN = re.compile(
 _DRIVE_ONLY = re.compile(r"^(?:open|mở)\s+(?:the\s+)?(?:(?:drive|disk|ổ(?:\s+đĩa)?)\s+([a-z])|([a-z])\s+drive):?$", re.I)
 
 
+_THEME = re.compile(
+    r"^(?:change|chaneg|switch|set|turn|put|make|đổi|chuyển|bật)\s+(?:on\s+)?(?:the\s+|my\s+)?"
+    r"(?:windows?|pc|computer|system|máy(?: tính)?|win)(?:'s)?\s+(?:theme\s+|mode\s+|giao diện\s+)?(?:to\s+|sang\s+)?(?:the\s+)?"
+    r"(?P<kind>dark|light|tối|sáng)(?P<word>\s+(?:mode|theme))?$",
+    re.I,
+)
+
+
 def _windows_open(request: str) -> Intent | None:
     """A folder on a drive, a well-known site in a named browser, or a search
     on such a site: one `open` line, nothing for a model to decide."""
@@ -238,6 +246,8 @@ def _windows_open(request: str) -> Intent | None:
     path = re.sub(r"^(?:open|mở)\s+", "", s, flags=re.I).strip("\"'")
     if path != s and is_folder_path(path):
         return Intent("open", text=path if len(path) > 2 else path + "\\")
+    if (m := _THEME.match(s)) and re.search(r"\b(mode|theme)\b|giao diện", s, re.I):
+        return Intent("open", text=f"Windows {'light' if m['kind'].lower() in ('light', 'sáng') else 'dark'} mode")
     if m := _DRIVE_ONLY.match(s):
         return Intent("open", text=(m[1] or m[2]).upper() + ":\\")
     if (m := _FOLDER_IN.match(s)) and not _TASKY.search(m["name"]):

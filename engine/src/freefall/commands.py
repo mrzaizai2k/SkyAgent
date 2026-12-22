@@ -111,6 +111,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
+MAX_EXPECT_S = 90  # expect "summary" 60: the longest an answer is waited for
 STRING_VERBS = {"type", "say", "done", "note", "point", "open", "tap", "expect", "hard"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
@@ -424,6 +425,9 @@ def parse_line(
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
+        within = None
+        if verb == "expect" and (m := re.match(r'^(".*")\s+(\d{1,3})\s*s?$', rest)):
+            rest, within = m[1], min(int(m[2]), MAX_EXPECT_S)
         if _unterminated_quote(rest):
             return bad("unterminated quoted string")
         text = _unquote(rest)
@@ -440,7 +444,7 @@ def parse_line(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
-        return Command(verb, {"text": text}, raw, index)
+        return Command(verb, {"text": text} | ({"s": within} if within else {}), raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 

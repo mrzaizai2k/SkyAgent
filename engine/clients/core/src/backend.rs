@@ -84,6 +84,10 @@ pub trait Accessibility {
     fn focus_takes_text(&mut self, _search: bool) -> bool {
         false
     }
+    /// That field also contains `text`. What it holds stays on this PC.
+    fn focus_holds(&mut self, _text: &str) -> bool {
+        false
+    }
 }
 
 pub trait Input {

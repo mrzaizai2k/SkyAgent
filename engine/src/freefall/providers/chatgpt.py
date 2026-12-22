@@ -776,7 +776,8 @@ class ChatGPTProvider:
         self.answer_only = False
         # The planner's lines as streamed text instead of one tool call.
         self.text_lines = os.environ.get("SKYAGENT_STREAM") == "1"
-        self.service_tier = ""  # "priority": Codex's Fast option
+        # "priority" is Codex's Fast option: quicker, and it uses the plan's limit up sooner.
+        self.service_tier = os.environ.get("SKYAGENT_CHATGPT_TIER", "")
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:

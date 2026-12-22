@@ -137,3 +137,85 @@ def test_follow_ups_outlive_a_connection(monkeypatch):
             await s.close()
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------- names, checks, sending
+def rows(*els):
+    from freefall.elements import parse_table
+
+    out = [dict(n=i, x=10, y=10 * i, w=50, h=8) | el for i, el in enumerate(els, 1)]
+    return parse_table(dict(table="t", frame_seq=1, frame=[1000, 1000], elements=out))
+
+
+def test_a_message_goes_out_unasked_only_to_the_chat_the_user_named():
+    from freefall.server.steer import named_by_user, place_of
+
+    assert named_by_user("tào lao", "say hi in tao lao group")
+    assert named_by_user("saved messages", "say hi to myself")
+    assert not named_by_user("2. sach noi", "say hi to myself")
+    assert not named_by_user("telegram", "say hi to mom")
+    assert not named_by_user("message", "message mom hi")
+    assert place_of("FA AI chat open, name at the top") == "fa ai"
+
+
+def test_the_page_wins_over_a_bookmark_and_a_vain_press_is_not_repeated():
+    from freefall.server.steer import find_named
+
+    bookmark = dict(role="button", title="Tào Lao", x=486, y=90)
+    chat = dict(role="link", title="Tào Lao, 14:02 hi", x=50, y=400)
+    page = dict(role="document", title="Messenger", x=0, y=130, w=1000, h=800)
+    assert find_named(rows(bookmark, page, chat), "Tào Lao") == (3, 1)
+    two = rows(dict(role="button", title="Go", x=10, y=10), dict(role="button", title="Go", x=500, y=10))
+    assert find_named(two, "Go") == (None, 2)
+    assert find_named(two, "Go", frozenset({(10, 10)})) == (2, 1)
+    label = dict(role="text", title="Choose your mode")
+    assert find_named(rows(label, dict(role="combobox", title="Choose your mode", y=300)), "Choose your mode") == (2, 1)
+
+
+def test_window_titles_and_chosen_items_say_what_is_open():
+    from freefall.server.steer import message_box, open_now
+
+    t = rows(
+        dict(role="window", title="Mom | Messenger"), dict(role="row", title="Dad"),
+        dict(role="row", title="FA AI", selected=True), dict(role="combobox", title="Mode", value="Dark"),
+        dict(role="field", title="Search"), dict(role="field", title="Tin nhắn"),
+    )
+    assert open_now(t) == {"mom | messenger", "fa ai", "dark"}
+    assert open_now(t, titles_only=True) == {"mom | messenger"}
+    assert message_box(t)["title"] == "Tin nhắn"
+
+
+def test_names_of_a_moving_page_still_count_but_never_another_windows():
+    from freefall.elements import ElementStore
+
+    async def run():
+        store = ElementStore()
+        store.exact = True
+        t = rows(dict(role="button", title="Go"))
+        t.frame_seq = 7
+        store.put(t)
+        assert await store.wait_for(9, 1000, 1000, 0.01) is None
+        assert await store.wait_for(9, 1000, 1000, 0.01, since=5) is t
+        assert await store.wait_for(9, 1000, 1000, 0.01, since=8) is None
+
+    asyncio.run(run())
+
+
+def test_long_waits_and_the_windows_theme():
+    from freefall.commands import Command, parse_line
+
+    c = parse_line('expect "summary" 60', width=100, height=100)
+    assert isinstance(c, Command) and c.args == {"text": "summary", "s": 60}
+    for said in ("change windows theme to light", "switch the pc to light mode"):
+        assert instant.match(said, platform="windows").text == "Windows light mode"
+    for said in ("chaneg window background to light version", "revert the theme", "open tele and change theme to light"):
+        assert (m := instant.match(said, platform="windows")) is None or "mode" not in m.text
+
+
+def test_a_chat_is_open_when_its_name_stands_at_the_top_too():
+    from freefall.server.steer import in_header
+
+    row = dict(role="row", title="Mom", x=20, y=400)
+    assert in_header(rows(row, dict(role="text", title="Mom", x=500, y=20)), "mom", (20, 400, "Mom"), 1000)
+    for other in (dict(role="text", title="Mom", x=30, y=430), dict(role="text", title="Dad", x=500, y=20)):
+        assert not in_header(rows(row, other), "mom", (20, 400, "Mom"), 1000)

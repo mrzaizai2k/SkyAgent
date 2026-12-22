@@ -42,7 +42,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
-from ..elements import ACTIONABLE
+from ..elements import ACTIONABLE, PROMPT_ELEMENTS
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
@@ -1796,7 +1796,14 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        front = frame.meta.get("foreground")
+        since = front[0] if front else None
+        # A big app needs up to a second to name its buttons, and a plan made
+        # without them costs far more. The first plan mostly opens something.
+        wait = 1.2 if since is not None and turn > 1 else None
+        self.table = (
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, wait, since) if self.elements else None
+        )
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1840,7 +1847,7 @@ class Brain:
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
-            elements_truncated=bool(table and table.truncated),
+            elements_truncated=bool(table and (table.truncated or len(table) > PROMPT_ELEMENTS)),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )

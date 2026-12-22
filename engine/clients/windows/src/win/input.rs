@@ -286,7 +286,14 @@ fn input(r: &Record) -> Option<INPUT> {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
+                    // Programs that read the keyboard itself (Blender, games)
+                    // know Shift only by its hardware code.
+                    wScan: if scan == 0 && vk != 0 {
+                        // SAFETY: a table lookup.
+                        unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 }
+                    } else {
+                        scan
+                    },
                     dwFlags: KEYBD_EVENT_FLAGS(flags),
                     time: 0,
                     dwExtraInfo: EXTRA_INFO,

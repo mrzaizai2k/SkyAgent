@@ -5,6 +5,8 @@
     {"n": 1, "role": "button", "title": "New report", "x": 2, "y": 2, "w": 30, "h": 8},
     {"n": 2, "role": "button", "title": "OK", "dialog": "Delete report? Report 12 will be deleted. This cannot be undone.", "x": 30, "y": 60, "w": 24, "h": 8},
     {"n": 3, "role": "button", "title": "Cancel", "dialog": "Delete report? Report 12 will be deleted. This cannot be undone.", "x": 60, "y": 60, "w": 24, "h": 8},
-    {"n": 4, "role": "text", "title": "Report 12 will be deleted. This cannot be undone.", "dialog": "Delete report? Report 12 will be deleted. This cannot be undone.", "x": 24, "y": 28, "w": 80, "h": 8}
+    {"n": 4, "role": "window", "title": "Reports", "x": 0, "y": 0, "w": 1, "h": 1},
+    {"n": 5, "role": "window", "title": "Delete report?", "x": 20, "y": 20, "w": 1, "h": 1},
+    {"n": 6, "role": "text", "title": "Report 12 will be deleted. This cannot be undone.", "dialog": "Delete report? Report 12 will be deleted. This cannot be undone.", "x": 24, "y": 28, "w": 80, "h": 8}
   ]
 }

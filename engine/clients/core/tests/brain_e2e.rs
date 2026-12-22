@@ -283,6 +283,8 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     let Some(b) = brain() else { return };
     let (backends, h) = fakes::backends(Some(APP));
     h.tree.borrow_mut().push(AxNode {
+        focused: false,
+        selected: false,
         role: "button".into(),
         title: Some("Search".into()),
         enabled: true,
@@ -292,6 +294,8 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
     });
     // The text field the demo clicks before it types.
     h.tree.borrow_mut().push(AxNode {
+        focused: false,
+        selected: false,
         role: "field".into(),
         title: Some("Message".into()),
         enabled: true,

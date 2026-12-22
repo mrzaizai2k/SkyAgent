@@ -98,6 +98,8 @@ pub struct Accessible {
 pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
     let (role, secure) = role(&a.role_name);
     AxNode {
+        focused: false,
+        selected: false,
         role: role.to_string(),
         title: some(&a.name),
         label: some(&a.description),
