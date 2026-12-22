@@ -40,7 +40,30 @@ pub enum AxAction {
     Insert(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Foreground {
+    pub window: isize,
+    pub root: isize,
+    pub owner: TargetBinding,
+    pub bounds: [f64; 4],
+}
+
 pub trait Accessibility {
+    fn foreground(&self) -> Option<Foreground> {
+        None
+    }
+    fn front_tree(
+        &mut self,
+        front: Foreground,
+        mapping: crate::plan::Mapping,
+        _acting: bool,
+    ) -> Result<Vec<AxNode>, String> {
+        self.tree(front.owner, mapping.region, mapping.frame)
+    }
+    fn unobstructed(&self, _front: Foreground, _x: f64, _y: f64) -> bool {
+        false
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -57,6 +80,11 @@ pub trait Accessibility {
 }
 
 pub trait Input {
+    /// Recheck the captured window before every system input batch.
+    fn post_foreground(&mut self, events: &[PlannedEvent], _front: Foreground) -> Result<&'static str, String> {
+        self.post(events, Mode::Drive, None)
+    }
+
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// Post events. Background mode delivers to `target` only (no pointer

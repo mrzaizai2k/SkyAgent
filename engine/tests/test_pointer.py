@@ -215,6 +215,57 @@ def test_point_line_grammar():
 
 
 # ------------------------------------------------------------ end to end
+def test_owner_drive_negotiates_only_the_window_and_offsets_clicks():
+    async def run():
+        steps = [(rows(0.5, 0.5, left=(1, 0, 0, 0)), None), (rows(0.5, 0.5), "complete")]
+        async with dexter(steps, capture=Rect(10, 20, 100, 80)) as (fake, connect):
+            s = Session(Config(pointer="dexter:ws://127.0.0.1:8770/ws"), object())
+            s.mode = "drive"
+            s.capabilities.add("ax.elements")
+            assert not s.accepts_elements and s.pointer() is None
+            s.owner = True
+            assert s.accepts_elements and s.pointer().foreground_only
+            pointer = DexterPointer("ws://127.0.0.1:8770/ws", connect=connect)
+            pointer.foreground_only = True
+            ring = ring_with(masked_jpeg(outside=True))
+            ring.newest().meta["foreground"] = [1, list(APP)]
+            lines = []
+
+            async def dispatch(line):
+                lines.append(line)
+                return True
+
+            result = await pointer.point("Click OK", frames=ring, dispatch=dispatch)
+            assert result.status == "done" and lines == ["click 160 140"]
+            assert fake.obs_sizes == {(100, 80)}
+            assert dict(fake.seen)["view"]["display"] == dict(x=0, y=0, w=200, h=140)
+
+    asyncio.run(run())
+
+
+def test_miss_allows_two_fresh_frames_then_stops():
+    from freefall.server.dispatch import SessionBrain
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), object())
+        s.mode = "drive"
+        brain = s.brain()
+        assert isinstance(brain, SessionBrain)
+        brain.pointer = ScriptedPointer([])
+        brain.pointer.foreground_only = True
+        s.ring.push(Frame(masked_jpeg(), W, H, 0.0))
+        for attempt in range(1, 4):
+            brain.interrupted.clear()
+            brain._refused_turn = False
+            asyncio.get_running_loop().call_soon(s.ring.push, Frame(masked_jpeg(), W, H, float(attempt)))
+            await brain.raw(['point "Click OK"'])
+            assert brain.last_point.status == "miss"
+            assert brain.killswitch.stopped == (attempt == 3)
+        assert len(brain.pointer.calls) == 3
+
+    asyncio.run(run())
+
+
 def test_pointer_streams_masked_capture_and_maps_steps_to_lines():
     steps = [
         (rows(0.5, 0.5), None),  # move toward the button

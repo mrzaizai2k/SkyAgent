@@ -6,10 +6,8 @@ dexter-server (local MLX on a Mac, or a GPU box) at the server's control rate,
 asks for a step every few frames, and turns each step into Freefall command
 lines that the caller dispatches through the safety gate and the client.
 
-Privacy: frames come only from the session ring, which the client fills with
-target-app frames masked to that app's windows. The session never builds a
-pointer outside Private mode (whole-screen capture). An optional guard box refuses any frame lit
-outside it before it leaves the brain.
+Private frames are masked by the client. In owner Drive, only the foreground
+rectangle can be negotiated and encoded. A configured guard still runs before encoding.
 
 The cursor Dexter sees is virtual: the last point this lane commanded. In
 background mode the real pointer never moves, so a small arrow is drawn at the
@@ -193,12 +191,23 @@ class DexterPointer:
         self.max_seconds = max_seconds
         self.max_presses = max_presses  # clicks, double clicks, right clicks, drags per instruction
         self.max_scrolls = max_scrolls
+        self.foreground_only = False
         self.guard = guard
         self.draw_cursor = draw_cursor
         self.package_version = package_version
         self._connect = connect
 
     # ------------------------------------------------------------ frames
+    def _bounds(self, frame):
+        if not self.foreground_only:
+            return (0, 0, frame.width, frame.height)
+        front = frame.meta.get("foreground")
+        if isinstance(front, list) and len(front) == 2 and isinstance(front[1], list) and len(front[1]) == 4:
+            x, y, r, b = front[1]
+            if all(type(v) is int for v in front[1]) and 0 <= x < r <= frame.width and 0 <= y < b <= frame.height:
+                return x, y, r, b
+        raise PointerError("missing foreground window")
+
     def _source(self, frame) -> Image.Image:
         """Decode one ring frame after the guard passed it."""
         if self.guard is not None:
@@ -291,6 +300,7 @@ class DexterPointer:
         if frame is None:
             return PointResult("error", "no frame")
         try:
+            self._bounds(frame)
             img = self._source(frame)
         except Exception as exc:
             return PointResult("error", f"frame guard: {exc}")
@@ -317,9 +327,10 @@ class DexterPointer:
         _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
         if not cfg.image_on_every_capture or cfg.combine != "play_steps":
             raise PointerError("this dexter-server does not serve a step model")
-        size = (frame.width, frame.height)
+        x, y, right, bottom = self._bounds(frame)
+        size = (right - x, bottom - y)
         display = Rect(0, 0, *size)
-        box = lit_bbox(img)
+        box = None if self.foreground_only else lit_bbox(img)
         wanted = Rect(box[0], box[1], box[2] - box[0], box[3] - box[1]) if box else display
         await ws.send(wire.view(display, wanted))
         kind, value = await self._expect(ws, {"view_set", "view_refused"}, OPEN_TIMEOUT_S)
@@ -331,6 +342,8 @@ class DexterPointer:
         capture: Rect = value
         if capture.x < 0 or capture.y < 0 or capture.x + capture.w > size[0] or capture.y + capture.h > size[1]:
             raise PointerError(f"dexter-server set a view {capture} outside the {size[0]}x{size[1]} frame")
+        # Dexter negotiates a window-local view. Lane and _encode use frame pixels.
+        capture = Rect(x + capture.x, y + capture.y, capture.w, capture.h)
         lane = Lane(capture, cursor=(capture.x + capture.w // 2, capture.y + capture.h // 2))
         await ws.send(wire.warmup(self._encode(img, capture, lane.cursor)))
         await self._expect(ws, {"warmup_done"}, WARMUP_TIMEOUT_S)
@@ -459,6 +472,11 @@ class DexterPointer:
                 last_frame_id = fid
                 newest = frames.newest()
                 if newest is not None and newest.seq != seq:
+                    if self.foreground_only and "foreground" not in newest.meta:
+                        await frames.wait_for(lambda f: f is newest and "foreground" in f.meta, 0.05)
+                    if self.foreground_only and newest.meta.get("foreground") != frame.meta.get("foreground"):
+                        drop("foreground changed")
+                        break
                     if (newest.width, newest.height) != (frame.width, frame.height):
                         # The app crop changed (window resized or moved to
                         # another display): pending points are in the old frame.

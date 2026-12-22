@@ -93,6 +93,75 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
 }
 
 #[test]
+fn owner_drive_tracks_the_window_and_rejects_stale_or_covered_targets() {
+    use freefall_client_core::backend::Foreground;
+    use freefall_client_core::owner;
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.owner_token = Some("fixture".into());
+    cfg.drive_consent = true;
+    let mut c = Client::new(cfg, client_end, backends);
+    let handshake = std::thread::spawn(move || {
+        let mut b = Brain(brain_end);
+        let create = b.expect("session.create");
+        assert!(
+            create["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("ax.elements"))
+        );
+        let proof = owner::proof("fixture", owner::Role::Brain, create["owner_nonce"].as_str().unwrap());
+        b.say(
+            "session.created",
+            json!({"session":"s_1","brain":"freefall/0.2","owner_proof":proof}),
+        );
+        b
+    });
+    c.start(Duration::from_secs(2)).unwrap();
+    let mut brain = handshake.join().unwrap();
+    let front = Foreground {
+        window: 42,
+        root: 42,
+        owner: APP,
+        bounds: [10., 10., 500., 300.],
+    };
+    *h.front.borrow_mut() = Some(front);
+    let mut secret = button("secret", [20, 20, 40, 20], true);
+    secret.secure = true;
+    *h.tree.borrow_mut() = vec![button("Send", [30, 30, 50, 20], true), secret];
+    let capture = |c: &mut Client<MemTransport>, b: &mut Brain| {
+        c.capture_once().unwrap();
+        b.expect("media");
+        b.expect("media.frame.meta");
+        b.expect("ax.elements")
+    };
+    let first = capture(&mut c, &mut brain);
+    assert_eq!(first["elements"].as_array().unwrap().len(), 1);
+    let press = json!({"cmd_id":"p","line":"press #1","frame_seq":1,"element":{"table":"t1","n":1}});
+    assert_eq!(command(&mut brain, &mut c, json!([press]))[0]["ok"], true);
+    let covered = json!({"cmd_id":"c","line":"click 35 35","frame_seq":1,"foreground_only":true});
+    assert_eq!(
+        command(&mut brain, &mut c, json!([covered]))[0]["error"],
+        "stale_target"
+    );
+    *h.front.borrow_mut() = Some(Foreground {
+        window: 43,
+        root: 43,
+        ..front
+    });
+    assert_eq!(command(&mut brain, &mut c, json!([press]))[0]["error"], "stale_target");
+    let next = capture(&mut c, &mut brain);
+    assert_ne!(next["table"], first["table"]);
+    assert_eq!(command(&mut brain, &mut c, json!([press]))[0]["error"], "stale_target");
+    assert_eq!(h.acted.borrow().len(), 1);
+    assert!(h.posted.borrow().is_empty());
+    *h.timeout.borrow_mut() = true;
+    assert_eq!(capture(&mut c, &mut brain)["elements"], json!([]));
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.

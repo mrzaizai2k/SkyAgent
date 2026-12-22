@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, Foreground};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -134,6 +134,9 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    fronts: VecDeque<(u32, Option<Foreground>)>,
+    generation: u32,
+    verified_owner: bool,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
@@ -173,6 +176,9 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            fronts: VecDeque::new(),
+            generation: 0,
+            verified_owner: false,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -207,12 +213,24 @@ impl<T: Transport> Client<T> {
         self.t.send_text(text)
     }
 
+    fn screen_drive(&self) -> bool {
+        self.verified_owner && self.requests_foreground()
+    }
+
+    fn requests_foreground(&self) -> bool {
+        self.cfg.mode == Mode::Drive
+            && self.binding().is_none()
+            && self.cfg.platform.as_deref() == Some("windows")
+            && self.cfg.owner_token.is_some()
+    }
+
     fn binding(&self) -> Option<TargetBinding> {
         self.cfg.scope.binding()
     }
 
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
+        self.verified_owner = false;
         let mut modes = vec![Mode::DryRun];
         if self.cfg.mode != Mode::DryRun {
             modes.push(self.cfg.mode);
@@ -222,8 +240,8 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || self.requests_foreground() {
+            capabilities.push(CAPABILITIES[1].to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -290,6 +308,7 @@ impl<T: Transport> Client<T> {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
+            self.verified_owner = true;
             return Ok(c);
         }
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
@@ -320,6 +339,7 @@ impl<T: Transport> Client<T> {
         };
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
+        let front = self.screen_drive().then(|| self.b.ax.foreground()).flatten();
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
@@ -344,6 +364,29 @@ impl<T: Transport> Client<T> {
             windows: plan.windows,
             captured: Some(captured),
         };
+        let mut meta = json!(meta);
+        let front = front.filter(|f| self.b.ax.foreground() == Some(*f));
+        if self.screen_drive() {
+            if self.fronts.back().map(|v| v.1) != Some(front) {
+                self.generation = seq;
+                self.tables.clear();
+                self.last_table = None;
+            }
+            self.fronts.push_back((seq, front));
+            if self.fronts.len() > KEEP_FRAMES {
+                self.fronts.pop_front();
+            }
+            if let Some(f) = front {
+                let mut crop = [0i64; 4];
+                for i in 0..2 {
+                    let scale = size[i] as f64 / plan.region[i + 2];
+                    let start = f.bounds[i] - plan.region[i];
+                    crop[i] = (start * scale).ceil().max(0.) as i64;
+                    crop[i + 2] = ((start + f.bounds[i + 2]) * scale).floor().min(size[i] as f64) as i64;
+                }
+                meta["foreground"] = json!([self.generation, crop]);
+            }
+        }
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((
             seq,
@@ -356,14 +399,30 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            let tree = self.b.ax.tree(target, plan.region, size)?;
+            self.send_table(seq, size, privacy::element_table(&tree, target, size))?;
+        } else if self.screen_drive() {
+            let mapping = Mapping {
+                region: plan.region,
+                frame: size,
+            };
+            let rows = front
+                .and_then(|f| {
+                    let tree = self.b.ax.front_tree(f, mapping, false).ok()?;
+                    (self.b.ax.foreground() == Some(f)).then(|| privacy::element_table(&tree, f.owner, size))
+                })
+                .unwrap_or_default();
+            self.send_table(seq, size, rows)?;
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+    fn send_table(
+        &mut self,
+        seq: u32,
+        size: [u32; 2],
+        (elements, truncated): (Vec<AxElement>, bool),
+    ) -> Result<(), String> {
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
@@ -499,6 +558,10 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            if self.queue.is_empty() {
+                // A takeover during the UIA re-read already NACKed this command.
+                break;
+            }
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -567,11 +630,41 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        let keyboard = events.iter().any(|e| {
+            matches!(
+                e,
+                plan::PlannedEvent::KeyDown { .. } | plan::PlannedEvent::Unicode { .. }
+            )
+        });
+        let mut guarded = None;
+        if self.screen_drive() && (c.foreground_only || keyboard) {
+            let front = self
+                .fronts
+                .iter()
+                .find(|v| v.0 == seq)
+                .and_then(|v| v.1)
+                .filter(|f| seq >= self.generation && self.b.ax.foreground() == Some(*f))
+                .ok_or("stale_target")?;
+            guarded = Some(front);
+            if c.foreground_only {
+                for e in &events {
+                    if let plan::PlannedEvent::MouseMove { x, y } = e
+                        && !self.b.ax.unobstructed(front, *x, *y)
+                    {
+                        return Err("stale_target".into());
+                    }
+                }
+            }
+        }
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
+        let posted = match guarded {
+            Some(f) => self.b.input.post_foreground(&events, f),
+            None => self.b.input.post(&events, self.cfg.mode, target),
+        };
+        match posted {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
@@ -702,7 +795,21 @@ impl<T: Transport> Client<T> {
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let front = if self.screen_drive() {
+            Some(
+                self.fronts
+                    .back()
+                    .and_then(|v| v.1)
+                    .filter(|f| self.b.ax.foreground() == Some(*f))
+                    .ok_or("stale_target")?,
+            )
+        } else {
+            None
+        };
+        let target = self
+            .binding()
+            .or_else(|| front.map(|f| f.owner))
+            .ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -715,7 +822,11 @@ impl<T: Transport> Client<T> {
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let tree = if let Some(f) = front {
+            self.b.ax.front_tree(f, m, true).map_err(|_| "stale_target")?
+        } else {
+            self.b.ax.tree(target, m.region, m.frame)?
+        };
         let (now, _) = privacy::element_table(&tree, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
@@ -767,6 +878,14 @@ impl<T: Transport> Client<T> {
                 AxAction::Insert(_) => "insert",
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
+        }
+        if let Some(f) = front
+            && self.b.ax.foreground() != Some(f)
+        {
+            return Err("stale_target".into());
+        }
+        if front.is_some() && self.poll_user()? != Decision::Ignore {
+            return Err("input: interrupted".into());
         }
         let via = self.b.ax.act(target, &current, &action)?;
         Ok(json!({ "via": via, "element": read_back }))

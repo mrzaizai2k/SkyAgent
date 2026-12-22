@@ -307,6 +307,11 @@ def system_prompt(
         prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
             "wait MS ", WINDOWS_OPEN_COMMAND_LINE + "wait MS ", 1
         )
+        prompt += """
+On Windows, first use the matching #N from this frame's element list. If the target is missing,
+use point "describe the target in the foreground window" when available. Use coordinates last.
+Before sending, verify the intended chat name at the top. Before done, verify the visible result in the intended place.
+"""
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

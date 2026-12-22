@@ -195,13 +195,22 @@ class ElementStore:
         self.latest: ElementTable | None = None
         self._changed = asyncio.Event()  # frame updates, including unchanged tables
         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
+        self.exact = False
+        self._frames = {}
         self.received = 0
 
     def put(self, table: ElementTable) -> None:
+        if self.exact:
+            self._remember(table.frame_seq, table)
         self.latest = table
         self.received += 1
         self._changed.set()
         self._replaced.set()
+
+    def _remember(self, seq, table):
+        self._frames[seq] = table
+        if len(self._frames) > 16:
+            del self._frames[next(iter(self._frames))]
 
     def receive(self, data: dict) -> None:
         """An `ax.elements` payload: a full table, or `unchanged: true` saying
@@ -214,6 +223,8 @@ class ElementStore:
                 and _int(seq) is not None
                 and frame == [t.width, t.height]
             ):
+                if self.exact:
+                    self._remember(seq, t)
                 t.frame_seq = max(t.frame_seq, seq)
                 self.received += 1
                 self._changed.set()
@@ -222,6 +233,7 @@ class ElementStore:
 
     def clear(self) -> None:
         self.latest = None
+        self._frames.clear()
 
     def for_frame(self, width: int, height: int) -> ElementTable | None:
         t = self.latest
@@ -244,7 +256,7 @@ class ElementStore:
             if t is not None and t.frame_seq >= seq:
                 break
             left = end - loop.time()
-            if left <= 0 or self.received == 0:
+            if left <= 0 or (not self.exact and self.received == 0):
                 break
             self._changed.clear()
             try:
@@ -252,4 +264,7 @@ class ElementStore:
                     await self._changed.wait()
             except TimeoutError:
                 break
+        if self.exact:
+            t = self._frames.get(seq)
+            return t if t is not None and t.fits(width, height) else None
         return self.for_frame(width, height)
