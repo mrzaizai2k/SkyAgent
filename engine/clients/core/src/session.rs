@@ -85,6 +85,12 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user about a risky line (its summary). True only for a clear yes.
+pub type Confirmer = Box<dyn FnMut(&str) -> bool>;
+
+/// Opens an app, folder, Settings page or link by name; returns its kind.
+pub type Opener = Box<dyn Fn(&str) -> Result<&'static str, String>>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -144,6 +150,8 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirmer: Option<Confirmer>,
+    opener: Option<Opener>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +183,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
+            opener: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -427,7 +437,12 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped
+                    && if self.confirmer.is_some() {
+                        self.ask_user(&r.summary, r.check_focus.as_deref())?
+                    } else {
+                        self.cfg.confirm == ConfirmPolicy::Approve
+                    };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -611,6 +626,41 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    /// Ask the user about risky lines instead of applying `ConfirmPolicy`.
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// What `open "Name"` uses in drive mode.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
+    }
+
+    /// Answering takes the mouse or keyboard, so that input is not a takeover;
+    /// anything done before it still counts.
+    fn ask_user(&mut self, summary: &str, check_focus: Option<&str>) -> Result<bool, String> {
+        self.poll_user()?;
+        // Keys the agent holds would change what the user's own click does.
+        if self.stopped || !self.b.input.held().is_empty() {
+            return Ok(false);
+        }
+        let known = match check_focus {
+            Some("text") => self.b.ax.focus_takes_text(false),
+            Some("search") => self.b.ax.focus_takes_text(true),
+            _ => false,
+        };
+        if known {
+            return Ok(true);
+        }
+        let approved = self.confirmer.as_mut().is_some_and(|ask| ask(summary));
+        if let Some(monitor) = self.monitor.as_mut() {
+            // Esc twice or Stop during the question still ends the task: the
+            // app's monitor repeats it on the next poll.
+            monitor();
+        }
+        Ok(approved)
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -630,8 +680,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; drive mode
+    /// uses the client's launcher, and without one acting says so.
     fn open(&self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
@@ -641,6 +691,11 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some(opener) = &self.opener
+        {
+            return Ok(json!({ "via": "shell", "open": opener(name)? }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

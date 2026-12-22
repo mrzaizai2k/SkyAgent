@@ -926,7 +926,9 @@ class ChatGPTProvider:
                 self.timing.mark_token()
                 yield "".join(text).strip() + "\n"
         except TimeoutError as exc:
-            raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
+            raise ProviderError(
+                f"the Codex turn took longer than {self.turn_timeout_s:.0f} s", status=504
+            ) from exc
         finally:
             client.unsubscribe(thread_id)
             if turn_id and not finished and not client.closed:
@@ -959,4 +961,5 @@ def create(model: str, config: Any) -> ChatGPTProvider:
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
+        turn_timeout_s=20.0,  # a normal turn takes 3-5 s; a stuck one is planned again once
     )

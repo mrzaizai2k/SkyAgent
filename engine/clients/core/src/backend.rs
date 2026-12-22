@@ -48,6 +48,12 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// The control with keyboard focus right now is an editable text field
+    /// (`search`: a search or address field). Never true for a password field
+    /// or when it cannot be told.
+    fn focus_takes_text(&mut self, _search: bool) -> bool {
+        false
+    }
 }
 
 pub trait Input {

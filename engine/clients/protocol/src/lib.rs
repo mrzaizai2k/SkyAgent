@@ -399,6 +399,11 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+    /// Asked only because the brain cannot see what has keyboard focus. The
+    /// client can: "text" is fine in any text field, "search" only in a
+    /// search or address field. Anything else still asks the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_focus: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

@@ -107,6 +107,18 @@ pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -
     !is_password && !under_password && matches!(control_type, control::EDIT | control::COMBO_BOX)
 }
 
+/// The focused control takes typed text (`search`: its Return only searches
+/// or goes to an address, never sends). `names`: its name and automation id,
+/// lowercase.
+pub fn takes_text(role: &str, editable: bool, names: &[String], search: bool) -> bool {
+    let text = matches!(role, "field" | "combobox" | "document") && editable;
+    if !search {
+        return text;
+    }
+    let words = ["search", "address", "omnibox", "tìm kiếm", "địa chỉ"];
+    text && role != "document" && names.iter().any(|n| words.iter().any(|w| n.contains(w)))
+}
+
 /// A field value as the table holds it: at most MAX_VALUE_CHARS characters.
 pub fn clip_value(v: &str) -> String {
     v.chars().take(MAX_VALUE_CHARS).collect()
@@ -313,6 +325,17 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn only_editable_fields_take_text_and_only_search_boxes_take_return() {
+        let n = |s: &str| [s.to_string(), String::new()];
+        assert!(takes_text("field", true, &n("message"), false));
+        assert!(!takes_text("field", true, &n("message"), true));
+        assert!(takes_text("field", true, &n("address and search bar"), true));
+        assert!(!takes_text("field", false, &n("search"), false));
+        assert!(!takes_text("button", true, &n("search"), true));
+        assert!(!takes_text("document", false, &n("page"), false));
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

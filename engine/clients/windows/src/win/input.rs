@@ -12,15 +12,18 @@ use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
@@ -93,7 +96,36 @@ fn our_window(h: HWND) -> bool {
     ancestors.into_iter().any(|w| !w.0.is_null() && probe::pid_of(w) == std::process::id())
 }
 
+/// Our bar floats over other windows: move it to the other end of the screen
+/// when it covers the point, so the click reaches what the model saw there.
+fn step_aside(point: POINT) {
+    unsafe {
+        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        if !our_window(root) {
+            return;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut r = RECT::default();
+        if GetWindowRect(root, &mut r).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+        {
+            return;
+        }
+        let work = info.rcWork;
+        let y = if r.top < (work.top + work.bottom) / 2 {
+            work.bottom - (r.bottom - r.top) - 8
+        } else {
+            work.top + 8
+        };
+        let _ = SetWindowPos(root, None, r.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 fn pointer_blocked(point: POINT) -> bool {
+    step_aside(point);
     unsafe {
         let hit = WindowFromPoint(point);
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
@@ -326,9 +358,13 @@ impl WinInput {
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
-        // review): Esc, a takeover, a held modifier or another window in
-        // front stops the line within one pause.
-        let user_input = monitor::user_input_count;
+        // review): a held modifier or another window in front stops the line
+        // within one pause. The user may move the mouse meanwhile; losing
+        // the hooks (Esc twice can no longer be seen) still stops it.
+        let user_input = || match monitor::user_input_count() {
+            u64::MAX => u64::MAX,
+            _ => 0,
+        };
         // SAFETY: GetAsyncKeyState only reads key state.
         let modifiers =
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));

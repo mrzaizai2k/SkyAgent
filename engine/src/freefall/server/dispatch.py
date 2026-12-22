@@ -177,6 +177,13 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        extra = {}
+        if verdict.reason == "the focused element is unknown" and not self.held_keys() and not self.mouse_held():
+            # Only the focus is in doubt, and the client can read it exactly.
+            if cmd.verb == "type" and all(ch.isprintable() for ch in cmd.args["text"]):
+                extra["check_focus"] = "text"
+            elif cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
+                extra["check_focus"] = "search"
         approved = await s.request(
             key,
             "confirm.request",
@@ -185,6 +192,7 @@ class WireGate(SafetyGate):
             cmd_id=s.cmd_id,
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
+            **extra,
         )
         await s.label("Working")
         return approved is True
@@ -396,9 +404,13 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    # Drive too for a name that matched nothing: nothing was opened or posted.
+    if mode not in ("background", "dry-run") and not (mode == "drive" and code == "open_not_found"):
+        return None
+    return RECOVERY_HINTS.get(code)
 
 
 def client_to_session(at, frame):

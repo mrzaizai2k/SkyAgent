@@ -1,56 +1,66 @@
 const {invoke,Channel}=window.__TAURI__.core;
 const $=id=>document.getElementById(id);
-let drive=true;
-let busy=false;
-let ready=false;
-async function refreshReadiness(){
- try{
-  await invoke("readiness");
-  if(!busy && !ready)$("status").textContent="Ready";
-  ready=true;
- }catch(err){
-  ready=false;
-  if(!busy)$("status").textContent=String(err);
- }
- if(!busy)$("go").disabled=!ready;
-}
-refreshReadiness();
-setInterval(refreshReadiness,500);
-for(const mode of ["dry","drive"]) $(mode).onclick=()=>{
- drive=mode==="drive";
- $("drive").ariaPressed=String(drive);
- $("dry").ariaPressed=String(!drive);
- $("go").textContent=drive?"Review ↗":"Run ↗";
+let busy=false, stopped=false;
+
+const message=text=>{$("msg").textContent=text;invoke("expand",{open:!!text})};
+
+// "double 115 238" -> "Clicked"
+const words={click:"Clicked",double:"Double-clicked",move:"Moved the pointer",drag:"Dragged",scroll:"Scrolled",
+ type:"Typed",press:"Pressed",wait:"Waited",hold:"Held",release:"Released",inspect:"Looked closer",point:"Pointed"};
+const plain=line=>{
+ const [,verb,rest]=line.match(/^(\S*)\s*(.*)$/s);
+ if(verb==="open")return "Opened "+rest.replaceAll('"',"");
+ if(verb==="done")return rest.replace(/^"|"$/g,"")||"Done";
+ return (words[verb]||line)+(verb==="press"||verb==="type"?" "+rest:"");
 };
-$("stop").onclick=$("pill-stop").onclick=()=>invoke("stop");
+
+async function waitReady(){
+ for(;;){
+  if(stopped)throw "Stopped";
+  try{return await invoke("readiness")}
+  catch(err){
+   err=String(err);
+   if(!/Starting|Restarting|did not|exited/.test(err))throw err;
+   $("step").textContent="Getting ready…";
+  }
+  await new Promise(done=>setTimeout(done,200));
+ }
+}
+
 $("form").onsubmit=async e=>{
  e.preventDefault();
- if(busy || !ready)return;
- busy=true;
- const lock=value=>{
- for(const id of ["task","drive","dry","go"]) $(id).disabled=value;
- $("stop").disabled=!value;
- };
- lock(true);
- $("steps").replaceChildren();
- const status=$("status");
- status.textContent=drive?"Waiting for approval":"Dry-run · Connecting";
- let start=performance.now();
+ const task=$("task").value.trim();
+ if(busy || !task)return;
+ busy=true;stopped=false;
+ document.body.classList.add("busy");
+ message("");
+ $("step").textContent="Thinking…";
+ const start=performance.now();
  const tick=()=>{$("timer").textContent=((performance.now()-start)/1000).toFixed(1)+" s"};
  const timer=setInterval(tick,100);
+ let said="", last="Done";
  const updates=new Channel();
- updates.onmessage=msg=>{
- if(msg==="Driving"){start=performance.now();status.textContent="● Driving";return}
- const i=msg.indexOf("|"),row=document.createElement("li"),time=document.createElement("time");
- time.textContent=msg.slice(0,i)+" s";
- row.append(msg.slice(i+1),time);
- $("steps").append(row);
- row.scrollIntoView({block:"nearest"});
- if(!drive)status.textContent="Dry-run · Simulating";
+ updates.onmessage=text=>{
+  const i=text.indexOf("|"), kind=text.slice(0,i), body=text.slice(i+1);
+  if(kind==="say"){said=body;$("step").textContent=body;return}
+  last=plain(body.slice(2));
+  $("step").textContent=body[0]==="×"?"Trying again…":last;
  };
  try{
- await invoke("run",{task:$("task").value,drive,updates});
- status.textContent=drive?"Done":"Dry-run finished";
- }catch(err){status.textContent=String(err)}
- finally{clearInterval(timer);tick();busy=false;lock(false);$("go").disabled=!ready}
+  await waitReady();
+  await invoke("run",{task,updates});
+  $("task").value="";
+  message(said||last);
+ }catch(err){message(String(err))}
+ finally{
+  clearInterval(timer);tick();
+  busy=false;document.body.classList.remove("busy");
+  $("task").focus();
+ }
 };
+$("stop").onclick=()=>{stopped=true;$("step").textContent="Stopping…";invoke("stop")};
+$("hide").onclick=()=>invoke("hide");
+$("grip").onmousedown=()=>invoke("drag");
+$("task").oninput=()=>{if($("msg").textContent)message("")};
+window.onkeydown=e=>{if(e.key==="Escape" && !busy)invoke("hide")};
+window.onfocus=()=>$("task").focus();

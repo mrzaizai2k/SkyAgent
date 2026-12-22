@@ -136,6 +136,19 @@ OPEN_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 
+# The Windows client opens by name too (clients/windows/src/win/open.rs, which
+# holds the same Settings page names).
+_WINDOWS_START_LINE = "- Press win to open Start, ctrl+l"
+_WINDOWS_OPEN_LINES = """- To open an app, folder, web page or Settings page, always write open "...". Never look for it with the Start menu, search or a desktop icon.
+- A Settings page name is one of: background, colors, themes, lock screen, taskbar, personalization, display, night light, sound, notifications, power, storage, bluetooth, mouse, keyboard, wifi, network, vpn, apps, default apps, startup apps, language, date and time, windows update, about.
+- Opening something is only the first step. Keep going until the change the user asked for is really made and visible, then write done. Dark or light mode is on the colors page; the desktop wallpaper or its colour is on the background page.
+- Use ctrl+l"""
+WINDOWS_OPEN_COMMAND_LINE = (
+    'open "Name"               (open an app or folder, or switch to an app: open "Notepad", open "Downloads")\n'
+    'open "Settings > background"   (open that Windows Settings page)\n'
+    'open "https://example.com"     (open a web page in the browser)\n'
+)
+
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
 BACKGROUND_HINT = (
@@ -285,6 +298,10 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if app_client and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", WINDOWS_OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

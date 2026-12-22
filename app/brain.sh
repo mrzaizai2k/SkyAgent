@@ -14,6 +14,7 @@ brain)
         fi
     fi
     export FREEFALL_CODEX_BIN SKYAGENT_WARM=1
+    export FREEFALL_MAX_SECONDS=600 FREEFALL_MAX_TURNS=40
     export TMPDIR="$PWD/brain-venv/tmp" PYTHONDONTWRITEBYTECODE=1
     export FREEFALL_DATA_DIR="$PWD/brain-venv/data" SKYAGENT_CONTROL_DIR="$PWD/brain-venv/control"
     mkdir -p "$TMPDIR"

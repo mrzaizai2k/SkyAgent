@@ -195,6 +195,27 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn focus_takes_text(&mut self, search: bool) -> bool {
+        // SAFETY: current-property reads on the focused element.
+        unsafe {
+            let Ok(e) = self.uia.GetFocusedElement() else {
+                return false;
+            };
+            if e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                return false;
+            }
+            let editable = || {
+                e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|p| p.CurrentIsReadOnly())
+                    .is_ok_and(|b| !b.as_bool())
+            };
+            let role = e.CurrentControlType().map(|c| uia::role(c.0)).unwrap_or("");
+            let names = [e.CurrentName(), e.CurrentAutomationId()];
+            let names = names.map(|n| n.map(|n| n.to_string().to_lowercase()).unwrap_or_default());
+            uia::takes_text(role, editable(), &names, search)
+        }
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
