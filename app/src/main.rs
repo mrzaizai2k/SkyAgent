@@ -7,8 +7,6 @@ use freefall_client_core::{
 };
 use freefall_windows::win;
 use std::{
-    os::windows::process::CommandExt,
-    process::Command,
     sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::{Duration as D, Instant},
 };
@@ -17,7 +15,8 @@ mod services;
 use services::Services;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    GW_HWNDNEXT, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -31,6 +30,40 @@ fn exclude(hwnd: isize) -> R<()> {
         ));
     }
     Ok(())
+}
+
+/// Give keyboard focus back to the window the user had in front, so keys the
+/// agent sends never land in SkyAgent.
+fn yield_focus(hwnd: isize) -> R<()> {
+    let ours = |h| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        pid == std::process::id()
+    };
+    unsafe {
+        if !ours(GetForegroundWindow()) {
+            return Ok(());
+        }
+        let mut h = GetWindow(hwnd as _, GW_HWNDNEXT);
+        while !h.is_null() {
+            if IsWindowVisible(h) != 0
+                && IsIconic(h) == 0
+                && !ours(h)
+                && !win::probe::is_cloaked(h as isize)
+                && SetForegroundWindow(h) != 0
+            {
+                break;
+            }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+        for _ in 0..20 {
+            if !ours(GetForegroundWindow()) {
+                return Ok(());
+            }
+            std::thread::sleep(D::from_millis(10));
+        }
+    }
+    Err("Could not hand focus back to your window".into())
 }
 
 unsafe extern "system" fn protect_dialog(
@@ -106,19 +139,6 @@ fn session(task: &str, drive: bool, token: String, notify: impl Fn(String) -> R<
     let monitor = win::monitor::Monitor::start()?;
     if drive {
         notify("Driving".into())?;
-        let backup = Command::new("powershell.exe")
-            .creation_flags(0x08000000)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("../snapshot.ps1"),
-            ])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !backup.success() {
-            return Err("Wallpaper backup failed".into());
-        }
         cfg.drive_consent = true;
         cfg.mode = Mode::Drive;
     }
@@ -275,7 +295,11 @@ async fn run(
             return Err("Stopped".into());
         }
         let layout = WindowLayout::save(&window).map_err(|e| e.to_string())?;
-        let result = match layout.shrink(&window) {
+        let ready = layout
+            .shrink(&window)
+            .map_err(|e| e.to_string())
+            .and_then(|()| yield_focus(hwnd));
+        let result = match ready {
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 session(&task, drive, token, |s| {
                     updates.send(s).map_err(|e| e.to_string())
@@ -284,7 +308,7 @@ async fn run(
             .await
             .map_err(|e| e.to_string())
             .and_then(|result| result),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         };
         let restored = layout.restore(&window).map_err(|e| e.to_string());
         result.and(restored)
@@ -295,6 +319,13 @@ async fn run(
 }
 fn main() {
     tauri::Builder::default()
+        // A second launch shows the open window instead of fighting for the ports.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .setup(|app| {
             let local = std::path::PathBuf::from(
                 std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?,

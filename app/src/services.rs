@@ -15,6 +15,8 @@ use std::{
 };
 
 const RESTARTS: usize = 3;
+/// Up this long means healthy: earlier failures no longer count.
+const HEALTHY: D = D::from_secs(60);
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,9 +173,13 @@ fn supervise(state: &Mutex<R<String>>, closing: &AtomicBool) -> R<()> {
     let mut brain: Option<OwnedChild> = None;
     let mut attempts = 0;
     let mut dexter_probe = Instant::now();
+    let mut up_since = Instant::now();
     while !closing.load(SeqCst) {
         if let Some(child) = &mut brain {
             if child.alive()? {
+                if up_since.elapsed() > HEALTHY {
+                    attempts = 1;
+                }
                 if dexter_probe.elapsed() < D::from_secs(10) {
                     thread::sleep(D::from_millis(500));
                     continue;
@@ -225,6 +231,7 @@ fn supervise(state: &Mutex<R<String>>, closing: &AtomicBool) -> R<()> {
         match start() {
             Ok((child, token)) => {
                 brain = Some(child);
+                up_since = Instant::now();
                 *state.lock().unwrap() = Ok(token);
             }
             Err(error) if attempts == RESTARTS || error.starts_with("Port 8765") => {

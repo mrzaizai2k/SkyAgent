@@ -246,3 +246,19 @@ mod tests {
         }
     }
 }
+
+/// Hidden by the shell (another desktop, or a suspended Store app).
+pub fn is_cloaked(hwnd: isize) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: a read-only query; a stale handle fails harmlessly.
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut c_void),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            4,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}

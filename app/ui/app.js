@@ -1,4 +1,4 @@
-﻿const {invoke,Channel}=window.__TAURI__.core;
+const {invoke,Channel}=window.__TAURI__.core;
 const $=id=>document.getElementById(id);
 let drive=false;
 let busy=false;

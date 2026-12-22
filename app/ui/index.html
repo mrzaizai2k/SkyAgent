@@ -25,8 +25,8 @@ body.working #working {display:flex; align-items:center; justify-content:center;
 <form id="form"><input maxlength="300" required autofocus id="task" placeholder="Ask SkyAgent to do something" autocomplete="off">
 <header><nav><button type="button" id="dry" aria-pressed="true">Dry-run</button><button id="drive" type="button" aria-pressed="false">Drive</button></nav><button id="go" disabled>Run ↗</button></header></form>
 <p>Full-screen frames go to ChatGPT and local Dexter. Dry-run simulates actions. Drive needs your approval each time.</p>
-<section><span id="status">Starting Dexter and brain?</span><time id="timer">0.0 s</time></section>
+<section><span id="status">Getting ready…</span><time id="timer">0.0 s</time></section>
 <ol id="steps"></ol>
 <footer><p>Esc twice to stop. Moving your mouse or typing stops Drive.</p><button disabled id="stop">Stop</button></footer>
-<div id="working">Working ? <button type="button" id="pill-stop">Stop</button></div>
+<div id="working">Working · <button type="button" id="pill-stop">Stop</button></div>
 <script src="app.js"></script></html>
