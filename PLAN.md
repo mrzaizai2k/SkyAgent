@@ -1,83 +1,118 @@
-# SkyAgent: ask less, hit the right place, remember corrections
+# SkyAgent: faster, more accurate brain
 
 ## Context
 
-You tried the new bar. It's fast enough, but four things are wrong:
+SkyAgent feels fast on simple tasks and bad on others. You want a fast model that decides easy or hard first, steps that run as they're written, a stronger model for hard tasks, Dexter used as much as possible, and no questions for plain clicks. We stay on your ChatGPT login.
 
-| What you saw | Cause in the code |
+What I found:
+
+| Finding | Effect |
 |---|---|
-| "hey see u later" went to the group **2. Sách Nói**, but SkyAgent said it went to you | ChatGPT guesses positions from a picture, and nothing checks the open chat before sending or the result before "Done" |
-| It asks "Allow this step? click 1000 532" for simple clicks | The risk check is a word list, not AI. If the task contains a word like "send", every click in it can ask |
-| It opens a new Edge when Edge is already open | `open "Name"` always launches; it never looks for a running window |
-| It doesn't get better with use | No lessons are saved. Freefall can store notes per app, but only uses them when tied to one app |
+| **The app sends one screen picture per second** | After each action, the brain can wait up to about 1 s to see the result. Dexter is built for pictures about 0.2 s apart, so it would work badly |
+| Commands reach us only when ChatGPT has finished writing all of them | Nothing runs while it writes |
+| Every task uses `gpt-6-luna` | Hard tasks get the light model. Your login also offers `gpt-6.1-terra` ("excels at visual understanding and computer use") and a 1.5× "Fast" option |
+| Dexter isn't used in full-screen tasks | ChatGPT guesses X and Y from a picture |
+| **Why it asks about `click x y`:** the safety check can't see what is at x y, so it looks for words like "send" in your task | Harmless clicks get flagged. Dexter clicking wouldn't fix this by itself, because it doesn't know whether a button is "Search" or "Delete". Knowing the button's name does |
 
-**Do now, by hand:** that message is still in the Sách Nói group. Delete it in Telegram if you don't want it there.
+**Dexter:** left, right and double clicks, drags, sliders, hover, holding and scrolling to a named text. It's best with one short instruction such as `Click the "Search" button at the top`. It can't type or plan, and it's unreliable at knowing when it's finished. Its makers pair it with `gpt-6.2-sol` as planner, and that pair scored 98.9% on a test of screen controls.
 
-Result wanted: simple tasks run without questions, clicks and messages go to the right place, and a correction you give once is remembered.
+## How a task will run
+
+1. **No AI for obvious commands.** "open Zalo" and "scroll down" run at once.
+2. **The fast model starts.** It either writes the steps or answers `hard`. This does your easy/hard check without a separate call that would slow every task.
+3. **Easy:** each line runs as soon as it's written.
+4. **Hard, harmful or unclear:** the stronger model takes over, writes a short plan with a visible check for each step, then does it.
+5. **When the screen isn't what the plan expected:** drop the rest of that plan and make a new one from the current screen (next section).
+
+## When a plan stops matching the screen
+
+Example: "send hi to myself on Telegram"
+
+| Plan 1 | Expected | What happened |
+|---|---|---|
+| 1. Open Telegram | Telegram in front | ✓ |
+| 2. Open Saved Messages | "Saved Messages" at the top | ✗ a group is open |
+| 3. Type "hi" | | cancelled, never runs |
+| 4. Press Enter | | cancelled, never runs |
+
+Plan 2 starts from the group screen: search "Saved Messages", open it, check the name, type, send.
+
+- **Each important step says what should appear**, with a new line such as `expect "Saved Messages"`. The next step waits for it, 2 s at most (longer when an app or page is loading).
+- **Checking is quick:** first Windows' own list of names and the window title, with no AI. If that can't tell, the fast model looks at the picture.
+- **Kill first, then plan.** Plan 1 is cancelled completely, including lines ChatGPT is still writing and any Dexter move, and held keys are released. Only then can Plan 2 act, so two plans never run together.
+- **Plan 2 knows what happened:** your task, the steps already done, what was expected and what is there now. It continues from there and doesn't repeat finished steps, so a message isn't sent twice.
+- **Who plans:** a small surprise, such as a popup, goes to the fast model. A second mismatch on the same step goes to the stronger one.
+- **Before sending, deleting or paying, the check must pass.** Unclear counts as no.
+- **Limit:** 3 new plans per task. After that it stops and tells you where it got stuck. A new plan can't undo steps that already ran.
+- Unrelated changes, such as a notification or a playing video, don't cancel a plan.
 
 ## Changes, in this order
 
-### 1. Ask only for harmful actions, decided by AI
+### 1. Merge Codex's button-list and Dexter work
+- Review the `stage3` branch and merge it. Order for every click: the button's name from Windows, then Dexter, then coordinates last.
 
-- Keep the instant word check as a first filter. Whatever it lets through runs at once, with no delay.
-- When it would ask you, ChatGPT judges first. It gets your task, the exact step and the current screen, and answers `ok`, `wrong_target` or `harmful`.
-  - **ok:** runs, no question.
-  - **wrong_target:** the step is not run; the planner gets the reason and tries again (2 times at most, then it stops and tells you).
-  - **harmful:** you get Allow / Cancel, with a plain sentence such as "Delete Report.docx?" instead of "click 1000 532".
-- **Harmful means:** delete or remove, reset or uninstall, change system or security settings, run a command, pay, or enter a password. An ordinary setting you asked for, such as the wallpaper or dark mode, is fine.
-- **Sending a message you asked for:** no question when the open chat matches the person you named. If it doesn't match, it isn't sent. If the AI can't tell, it asks you.
-- Rules that already block a step stay. Delete shortcuts, commands and passwords always ask you, whatever the AI says. If the AI fails or takes over 8 s, it asks you.
-- Cost: about 2–4 s, only on steps that would have interrupted you.
+### 2. Faster eyes
+- During a task, send a new picture right after each action and about every 150 ms while something is moving or Dexter is working. Otherwise, slow down. Skip pictures that didn't change.
+- These go to the local brain only. ChatGPT still gets one per round.
+- Files: `run_task` in `app/src/main.rs`, `capture_once` in `engine/clients/core/src/session.rs`.
 
-Files: `engine/src/freefall/server/dispatch.py` (`WireGate.ask`), new `engine/src/freefall/safety/judge.py`, reusing the ChatGPT provider and the JSON reading in `decide/structured.py`; `allow_step` in `app/src/main.rs` for the clearer text.
+### 3. Run steps as they arrive
+- Ask ChatGPT for plain text lines instead of a tool call, and pass on each piece as it arrives. The planner loop and `brain/stream_guard.py` already handle this, including repeated text after a reconnect.
+- The safety check still sees every complete line before it runs. If a step fails, the remaining lines are dropped.
+- File: `engine/src/freefall/providers/chatgpt.py`.
 
-### 2. Use the window that is already open
+### 4. Two brains
+- Time `luna`, `terra` and `sol` on the same few made-up screenshots, with and without "Fast". Choose the fast and strong models from the results. My starting guess is `luna` and `terra`.
+- "Fast" can use more of your plan's limit, so I'd use it only if the gain is clear.
+- Add `hard "reason"` to the fast model's commands, and switch to the strong model when the same step fails twice. The bar shows "Thinking harder…".
+- Files: `brain/loop.py`, `brain/prompt.py`, `server/session.py`, and `app/brain.sh` for the model names.
 
-- `open "Edge"` brings the running Edge window forward, and only launches when there is none. The same goes for every app. `open "new Edge window"` still opens a new one.
-- A web address opens as a tab in the browser you named, or in your default browser.
-- The planner is told which apps are open (names only, not window titles).
+### 5. Replan when the screen differs
+- Add `expect "text"`, the check, the cancel and the handover to Plan 2, as described above. The bar shows "Changing plan…".
+- Reuse `interrupt()`, which already drops a turn's remaining lines. The existing `_replan_watch` needs a safety model with an API key, which we don't have, so our check replaces its question.
+- Files: `commands.py`, `brain/loop.py`, `brain/prompt.py`, `server/dispatch.py`.
 
-Files: `engine/clients/windows/src/win/open.rs`, reusing `probe::raw_windows` and `winlist::owner`; `engine/src/freefall/brain/prompt.py`.
+### 6. Use Dexter fully
+- Add the prompting rules from Dexter's own guide: start with the action, quote the visible text, say where it is, one target per line.
+- Use it for drags, sliders, maps, canvases, and "scroll until X is visible".
+- Look at the screen after it finishes, never trust its own "done". One retry with a clearer instruction, then another way.
+- Warm it up when the app starts, and keep the connection open between clicks if setup proves slow.
+- Files: `point/dexter.py`, `brain/prompt.py`.
 
-### 3. Click the right thing (stage 3)
+### 7. Stop asking about clicks
+- **Name known and harmless:** runs, no question and no AI check.
+- **Name says delete, pay, reset, uninstall and similar:** asks you.
+- **Send buttons:** checked against the chat name, as now.
+- **Name unknown:** runs, unless your task itself is about deleting, paying, resetting, sending or similar. Then the AI looks first, as now.
+- Delete shortcuts, commands and passwords still always ask.
+- File: `engine/src/freefall/safety/gate.py` (`risk`, `assess`).
 
-- For the window in front, send Windows' own list of buttons and fields with each picture. The planner then writes `press #12 "Saved Messages"` instead of guessing X and Y.
-- Refresh the list when another window comes to the front, and re-check the button just before pressing it. Password fields are never read.
-- Apps that give Windows no useful list (Telegram may be one) use Dexter on that window: `point "Saved Messages in the chat list"`.
-- Before sending, the planner must see the right chat name at the top. Before "Done", it must check that the result is visible in the right place.
-
-Files: `engine/clients/core/src/{session,privacy}.rs`, `engine/clients/windows/src/win/{ax,capture}.rs`, `engine/src/freefall/server/session.py` (`elements`, `pointer()`), `engine/src/freefall/brain/loop.py`.
-
-### 4. Learn from you
-
-- After a task, type a correction in the bar, for example `wrong, "myself" means Saved Messages in Telegram`, or `remember: always use the Edge that is open`. SkyAgent turns it into one short rule and shows "Learned: …".
-- Rules are saved on your PC, per app or for everything, and go to ChatGPT with later tasks. This is saved notes, not training of the model.
-- **Skills:** `save this as "morning report"` stores the steps that worked. Typing that name later gives them to the planner as a guide. It still checks the screen, so it copes when windows move.
-- Only your own typed words create rules, never text on the screen. Rules can't switch off the harmful-action question.
-- The tray menu gets **What I learned**, which opens the list so you can edit or delete it.
-
-Files: `engine/src/freefall/app_notes.py` (reuse its storage, add an "everything" group), new `engine/src/freefall/skills.py`, `engine/src/freefall/server/session.py`, `app/src/main.rs`, `app/ui/app.js`.
+### 8. Other gains
+- **Several steps per round:** when the path is known, write all its steps at once. Stop only where the screen must be read.
+- **Keyboard first:** shortcuts such as Ctrl+K or Ctrl+F to find a chat are quicker and safer than clicking through a list.
+- **Smaller pictures:** try sending ChatGPT the front window instead of the whole screen. Keep it only if it's faster and no less accurate.
+- **Timing log:** record thinking, acting and waiting time for each step, on your PC only, without screenshots or typed text. Then "it was slow" has a clear cause.
 
 ## Who does what
 
-- **Claude:** parts 1, 2 and 4, which are small and in code I've just worked on.
-- **Codex** (`gpt-6.3-astra`, medium): part 3, the hard one. It uses simulated input only and never clicks Allow. I review it before you get it.
-- You get a build after parts 1 and 2, then one after part 3, then one after part 4. I ask you to quit SkyAgent from the tray before each new build.
-- Commits stay on your PC; nothing is pushed.
+- **Claude:** reviews part 1, and does parts 3, 4, 5, 7 and 8.
+- **Codex** (`gpt-6.3-astra`, medium): parts 2 and 6, in its separate copy, with simulated input only.
+- **Build A:** parts 1, 2, 3, 5 and 7: faster, right place, new plan when needed. **Build B:** parts 4, 6 and 8. Until Build B, the same model makes both plans.
+- I ask you to quit SkyAgent before each build. Commits stay on your PC.
 
 ## Checks
 
-One build, only the tests for what changed, then you try it.
+Only the tests for what changed, then you try it.
 
-| Try this | Pass |
-|---|---|
-| "send hi to myself on Telegram" | goes to Saved Messages, no question |
-| The same with another chat open | never sent to that chat |
-| "open Facebook on Edge" with Edge open | uses that Edge, no question |
-| "change the background to black" | no question |
-| "delete test.txt on the desktop" | asks first, in plain words |
-| Correct it once, repeat the task | does it right the second time |
+| Try | Now | Goal |
+|---|---|---|
+| "open Zalo" | 7.2 s | under 2 s |
+| "send hi to myself on Telegram" | 22.1 s, wrong chat | under 12 s, right chat, no question |
+| "change the background to black" | not timed | under 12 s, no question |
+| "delete test.txt on the desktop" | not tried | asks first |
+| The same, with another Telegram chat open first | not tried | drops the old plan, reaches Saved Messages, sends once |
+| Drag a slider, such as volume | not tried | works through Dexter |
 
-Automatic tests cover: AI says ok / wrong target / harmful, AI fails or is slow (asks you), delete and command steps always ask, screen text can't create a rule, and `open` picks a running window.
+Automatic tests cover: a line runs before the reply ends, no step runs twice after a reconnect, `hard` switches models, a failed `expect` cancels every later step, Plan 1 can't act after Plan 2 starts, finished steps aren't repeated, a harmless named click never asks, and Delete always asks.
 
-**Limit:** apps with no button list still depend on Dexter or ChatGPT reading the picture, so a miss is possible. The check before sending is there to catch it.
+**Not certain yet:** the times are goals, not promises. Dexter's makers recommend a 4090-class graphics card and yours is a 3060, so I'll measure its real speed in part 6. If it's too slow, it's used only where the button list has no match.
