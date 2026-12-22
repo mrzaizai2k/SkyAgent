@@ -645,3 +645,17 @@ def test_a_bad_system_proxy_fails_cleanly_without_echoing_it(monkeypatch, proxy_
         asyncio.run(probe("wss://gpu.example.net/ws", key="k", timeout=5.0))
     assert str(err.value) == f"cannot reach wss://gpu.example.net/ws ({error})"
     assert "s3cret" not in str(err.value) and "alice" not in str(err.value)
+def test_warm_uses_one_synthetic_frame_and_closes_session():
+    async def run():
+        async with dexter([(rows(0.5, 0.5, left=(1, 0, 0, 0)), "complete")],
+                          capture=Rect(0, 0, 1280, 720)) as (fake, connect):
+            pointer = DexterPointer("ws://127.0.0.1:8770/ws", connect=connect)
+            await pointer.warm()
+        kinds = [kind for kind, _ in fake.seen]
+        assert kinds[:5] == ["config", "view", "warmup", "session_begin", "instruction"]
+        assert kinds[5:-1] and set(kinds[5:-1]) == {"obs"}
+        assert kinds[-1] == "session_end"
+        assert sum(detail["request"] for kind, detail in fake.seen if kind == "obs") == 1
+        assert fake.obs_sizes == {(1280, 720)}
+
+    asyncio.run(run())

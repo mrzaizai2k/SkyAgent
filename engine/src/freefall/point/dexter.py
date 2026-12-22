@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from io import BytesIO
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw
@@ -250,6 +251,22 @@ class DexterPointer:
                 raise PointerError(f"unexpected {kind} from dexter-server")
 
     # ------------------------------------------------------------ run
+    async def warm(self) -> None:
+        """Compile the model and open a session using a generated JPEG."""
+        buf = BytesIO()
+        Image.new("RGB", (1280, 720), (64, 64, 64)).save(buf, "JPEG")
+        frame = SimpleNamespace(jpeg=buf.getvalue(), width=1280, height=720, seq=0)
+
+        async def refuse(_line):
+            return False
+
+        result = await self.point(
+            "Warm-up", frames=SimpleNamespace(newest=lambda: frame),
+            dispatch=refuse, _warmup=True,
+        )
+        if result.status != "warmed":
+            raise PointerError(f"Dexter warm-up failed: {result.summary()}")
+
     async def point(
         self,
         instruction: str,
@@ -258,6 +275,7 @@ class DexterPointer:
         dispatch: Callable[[str], Awaitable[bool]],
         should_stop: Callable[[], bool] = lambda: False,
         stop_after_press: bool = False,
+        _warmup: bool = False,
     ) -> PointResult:
         """Run one instruction to done, impossible, timeout or a stop.
 
@@ -281,7 +299,7 @@ class DexterPointer:
         except Exception as exc:
             return PointResult("error", f"cannot reach dexter-server at {self.url}: {type(exc).__name__}")
         try:
-            return await self._session(ws, instruction, frames, frame, img, dispatch, should_stop, t_start)
+            return await self._session(ws, instruction, frames, frame, img, dispatch, should_stop, t_start, _warmup)
         except (PointerError, wire.WireError) as exc:
             return PointResult("error", str(exc)[:300])
         except (OSError, TimeoutError) as exc:
@@ -294,7 +312,7 @@ class DexterPointer:
             except Exception:
                 pass
 
-    async def _session(self, ws, instruction, frames, frame, img, dispatch, should_stop, t_start) -> PointResult:
+    async def _session(self, ws, instruction, frames, frame, img, dispatch, should_stop, t_start, warmup) -> PointResult:
         await ws.send(wire.config(self.package_version))
         _, cfg = await self._expect(ws, {"server_config"}, OPEN_TIMEOUT_S)
         if not cfg.image_on_every_capture or cfg.combine != "play_steps":
@@ -322,7 +340,7 @@ class DexterPointer:
         result = PointResult("timeout", capture=capture)
         result.setup_ms = (time.perf_counter() - t_start) * 1000
         try:
-            await self._play(ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result)
+            await self._play(ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result, warmup)
         finally:
             result.lines = list(lane.sent)
             try:
@@ -332,7 +350,7 @@ class DexterPointer:
                 pass
         return result
 
-    async def _play(self, ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result):
+    async def _play(self, ws, sid, cfg, instruction, frames, frame, img, lane, dispatch, should_stop, result, warmup):
         hz = cfg.control_hz
         steps = _Steps(cfg.request_stride)
         queue: asyncio.Queue = asyncio.Queue()
@@ -390,6 +408,9 @@ class DexterPointer:
                     result.step_ms.append((time.perf_counter() - sent) * 1000)
                 result.inference_ms.append(value.inference_ms)
                 result.steps += 1
+                if warmup:
+                    ending.append("warmed")
+                    return
                 steps.take(value, frame_now())
                 if value.step_status in ("complete", "impossible"):
                     ending.append("done" if value.step_status == "complete" else "impossible")

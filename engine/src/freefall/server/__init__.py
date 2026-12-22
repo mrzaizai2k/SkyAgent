@@ -28,7 +28,8 @@ from .session import Session
 
 
 def socket_path(port):
-    directory = Path.home() / ".freefall"
+    local = os.environ.get("SKYAGENT_CONTROL_DIR")
+    directory = Path(local) if local else Path.home() / ".freefall"
     if sys.platform == "win32":
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"control-{port}.json"
@@ -87,8 +88,9 @@ def _task_id_start() -> int:
 
 
 class Hub:
-    def __init__(self, cfg, owner_token=None):
+    def __init__(self, cfg, owner_token=None, *, provider_warmed=False):
         self.cfg = cfg
+        self.provider_warmed = provider_warmed
         self.sessions = set()
         # A session that proves this token in session.create is the app that
         # started the brain: it may set the user's settings (Drive,
@@ -130,7 +132,7 @@ class Hub:
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
-        s = Session(self.cfg, ws, task_ids=self.task_ids)
+        s = Session(self.cfg, ws, task_ids=self.task_ids, provider_warmed=self.provider_warmed)
         try:
             async with asyncio.timeout(10):
                 raw = await ws.recv()
@@ -286,7 +288,18 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
-    hub = Hub(cfg, owner_token=take_owner_token())
+    owner_token = take_owner_token()
+    prewarm = os.environ.get("SKYAGENT_WARM") == "1"
+    if prewarm:
+        from ..point import get_pointer
+        from ..providers import get_provider
+
+        pointer = get_pointer(cfg.pointer, cfg)
+        async with asyncio.TaskGroup() as warm:
+            warm.create_task(get_provider(cfg.provider, cfg).warm())
+            if pointer is not None:
+                warm.create_task(pointer.warm())
+    hub = Hub(cfg, owner_token=owner_token, provider_warmed=prewarm)
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

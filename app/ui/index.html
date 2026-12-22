@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'unsafe-inline'">
 <style>
@@ -15,12 +15,18 @@ section{border-top:1px solid #35363b;padding-top:15px;color:#ffbf99;font-weight:
 time{font:12px Consolas;color:#c2bfc7;white-space:nowrap;margin-left:auto}
 ol{list-style:none;margin:0;padding:0;overflow:auto;flex:1}li{padding:8px 0;overflow-wrap:anywhere;color:#dedde3}li:last-child{color:#ffd2af}
 footer{justify-content:space-between}footer p{max-width:275px}
+#working {display:none}
+body.working {padding:0; gap:0}
+body.working > :not(#working):not(script) {display:none}
+body.working #working {display:flex; align-items:center; justify-content:center; gap:8px; height:100%}
+#working button {padding:6px 9px;background:#a32c3a}
 </style>
 <header><svg viewBox="0 0 64 64"><path d="M7 30 56 9 39 55 30 36 46 19 24 33Z"/></svg>SkyAgent<small>ChatGPT · Dexter</small></header>
 <form id="form"><input maxlength="300" required autofocus id="task" placeholder="Ask SkyAgent to do something" autocomplete="off">
-<header><nav><button type="button" id="dry" aria-pressed="true">Dry-run</button><button id="drive" type="button" aria-pressed="false">Drive</button></nav><button id="go">Run ↗</button></header></form>
+<header><nav><button type="button" id="dry" aria-pressed="true">Dry-run</button><button id="drive" type="button" aria-pressed="false">Drive</button></nav><button id="go" disabled>Run ↗</button></header></form>
 <p>Full-screen frames go to ChatGPT and local Dexter. Dry-run simulates actions. Drive needs your approval each time.</p>
-<section><span id="status">Waiting for you</span><time id="timer">0.0 s</time></section>
+<section><span id="status">Starting Dexter and brain?</span><time id="timer">0.0 s</time></section>
 <ol id="steps"></ol>
 <footer><p>Esc twice to stop. Moving your mouse or typing stops Drive.</p><button disabled id="stop">Stop</button></footer>
+<div id="working">Working ? <button type="button" id="pill-stop">Stop</button></div>
 <script src="app.js"></script></html>

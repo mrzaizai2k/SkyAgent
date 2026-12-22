@@ -1,0 +1,259 @@
+use crate::{D, Instant, R};
+use freefall_client_core::{Client, ClientConfig, fakes, owner, transport::WsTransport};
+use serde::Deserialize;
+use std::{
+    fs,
+    net::TcpStream,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    thread,
+};
+
+const RESTARTS: usize = 3;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    distro: Option<String>,
+    wsl_root: Option<String>,
+    codex_bin: Option<String>,
+    #[serde(default)]
+    dexter_command: Vec<String>,
+}
+
+impl Config {
+    fn load() -> R<Self> {
+        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)
+            .join("SkyAgent/config.json");
+        match fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn launch(&self, service: &str, token: Option<&str>) -> R<OwnedChild> {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.creation_flags(0x08000000);
+        if let Some(distro) = &self.distro {
+            cmd.args(["-d", distro]);
+        }
+        cmd.args([
+            "--exec",
+            "bash",
+            "-c",
+            &include_str!("../brain.sh").replace('\r', ""),
+            "skyagent",
+            self.wsl_root.as_deref().unwrap_or("~"),
+            service,
+        ]);
+        if service == "dexter" {
+            cmd.args(&self.dexter_command);
+        }
+        let mut exported = std::env::var("WSLENV").unwrap_or_default();
+        if let Some(token) = token {
+            cmd.env("FREEFALL_OWNER_TOKEN", token);
+            exported.push_str(":FREEFALL_OWNER_TOKEN/u");
+        }
+        if let Some(bin) = &self.codex_bin {
+            cmd.env("FREEFALL_CODEX_BIN", bin);
+            exported.push_str(":FREEFALL_CODEX_BIN/u");
+        }
+        cmd.env("WSLENV", exported.trim_start_matches(':'))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(OwnedChild)
+            .map_err(|e| format!("Cannot launch {service} in WSL: {e}"))
+    }
+}
+
+struct OwnedChild(Child);
+
+impl OwnedChild {
+    fn alive(&mut self) -> R<bool> {
+        self.0
+            .try_wait()
+            .map(|s| s.is_none())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        // EOF asks the WSL wrapper to shut down its own process group.
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + D::from_secs(4);
+        while self.alive().unwrap_or(false) && Instant::now() < deadline {
+            thread::sleep(D::from_millis(50));
+        }
+        if self.alive().unwrap_or(false) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn port(n: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], n).into(), D::from_millis(120)).is_ok()
+}
+
+pub struct Services {
+    state: Arc<Mutex<R<String>>>,
+    closing: Arc<AtomicBool>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Services {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(Err("Starting Dexter and brain…".into())));
+        let closing = Arc::new(AtomicBool::new(false));
+        let status = Arc::clone(&state);
+        let shutdown = Arc::clone(&closing);
+        let worker = thread::spawn(move || {
+            if let Err(error) = supervise(&status, &shutdown) {
+                *status.lock().unwrap() = Err(error);
+            }
+        });
+        Self {
+            state,
+            closing,
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    pub fn token(&self) -> R<String> {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn shutdown(&self) {
+        self.closing.store(true, SeqCst);
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn ready(child: &mut OwnedChild, name: &str, endpoint: u16, closing: &AtomicBool) -> R<()> {
+    let limit = Instant::now() + D::from_secs(300);
+    while !closing.load(SeqCst) && Instant::now() < limit {
+        if !child.alive()? {
+            return Err(format!(
+                "{name} exited during startup. See {name}.log in the WSL SkyAgent folder."
+            ));
+        }
+        if port(endpoint) {
+            return Ok(());
+        }
+        thread::sleep(D::from_millis(150));
+    }
+    Err(format!(
+        "{name} did not become ready. See {name}.log in the WSL SkyAgent folder."
+    ))
+}
+
+fn supervise(state: &Mutex<R<String>>, closing: &AtomicBool) -> R<()> {
+    let cfg = Config::load()?;
+    let mut dexter = None;
+    let mut brain: Option<OwnedChild> = None;
+    let mut attempts = 0;
+    let mut dexter_probe = Instant::now();
+    while !closing.load(SeqCst) {
+        if let Some(child) = &mut brain {
+            if child.alive()? {
+                if dexter_probe.elapsed() < D::from_secs(10) {
+                    thread::sleep(D::from_millis(500));
+                    continue;
+                }
+                dexter_probe = Instant::now();
+                if port(8766) {
+                    continue;
+                }
+            }
+        }
+        if attempts > RESTARTS {
+            return Err("Brain or Dexter failed after 3 restart attempts. See brain.log and dexter.log in WSL.".into());
+        }
+        if attempts > 0 {
+            *state.lock().unwrap() = Err(format!("Restarting services ({attempts}/{RESTARTS})…"));
+        }
+        let replacing_brain = brain.is_some();
+        drop(brain.take());
+        if replacing_brain {
+            // WSL's Windows localhost relay can outlive the Linux listener.
+            let deadline = Instant::now() + D::from_secs(5);
+            while !closing.load(SeqCst) && Instant::now() < deadline && port(8765) {
+                thread::sleep(D::from_millis(150));
+            }
+        }
+        if closing.load(SeqCst) {
+            break;
+        }
+        let mut start = || -> R<(OwnedChild, String)> {
+            if !port(8766) {
+                drop(dexter.take());
+                let mut child = cfg.launch("dexter", None)?;
+                ready(&mut child, "dexter", 8766, closing)?;
+                dexter = Some(child);
+            }
+            if port(8765) {
+                return Err("Port 8765 is occupied by another process".into());
+            }
+            let token = owner::random_hex()?;
+            let mut child = cfg.launch("brain", Some(&token))?;
+            ready(&mut child, "brain", 8765, closing)?;
+            let mut config = ClientConfig::new(freefall_windows::CLIENT_NAME);
+            config.owner_token = Some(token.clone());
+            let ws = WsTransport::connect(crate::BRAIN_URL, D::from_secs(4))?;
+            // Verify ownership before marking ready, with no capture or input.
+            Client::new(config, ws, fakes::backends(None).0).start(D::from_secs(5))?;
+            Ok((child, token))
+        };
+        match start() {
+            Ok((child, token)) => {
+                brain = Some(child);
+                *state.lock().unwrap() = Ok(token);
+            }
+            Err(error) if attempts == RESTARTS || error.starts_with("Port 8765") => {
+                return Err(error);
+            }
+            Err(error) => {
+                *state.lock().unwrap() = Err(error);
+                thread::sleep(D::from_millis(750));
+            }
+        }
+        attempts += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_overrides() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.distro.is_none() && cfg.wsl_root.is_none() && cfg.dexter_command.is_empty());
+        let cfg: Config = serde_json::from_str(
+            r#"{"distro":"Local Linux","dexter_command":["local-dexter","serve"]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.distro.as_deref(), Some("Local Linux"));
+        assert_eq!(cfg.dexter_command, ["local-dexter", "serve"]);
+        assert!(serde_json::from_str::<Config>(r#"{"disttro":"typo"}"#).is_err());
+    }
+}

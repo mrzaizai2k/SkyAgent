@@ -1,70 +1,53 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 use freefall_client_core::{
-    Client, ClientConfig, disclosure, owner,
+    Client, ClientConfig, disclosure,
     protocol::{BrainEvent, Mode},
     safety::{EVENT_TAG, UserEvent, UserEventKind},
     transport::WsTransport,
 };
 use freefall_windows::win;
 use std::{
-    net::TcpStream,
     os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::{Duration as D, Instant},
 };
-use tauri::{WindowEvent, ipc::Channel};
+use tauri::{Manager, WindowEvent, ipc::Channel};
+mod services;
+use services::Services;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+};
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 type R<T> = Result<T, String>;
-struct Brain(Child);
-impl Drop for Brain {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
+const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
+fn exclude(hwnd: isize) -> R<()> {
+    if unsafe { SetWindowDisplayAffinity(hwnd as _, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+        return Err(format!(
+            "Cannot exclude SkyAgent from capture: {}",
+            std::io::Error::last_os_error()
+        ));
     }
+    Ok(())
 }
-fn port(n: u16) -> bool {
-    TcpStream::connect_timeout(&([127, 0, 0, 1], n).into(), D::from_millis(120)).is_ok()
-}
-fn launch(token: &str) -> R<Brain> {
-    if !port(8766) {
-        return Err("Dexter not reachable".into());
-    }
-    if port(8765) {
-        return Err("Port 8765 already occupied".into());
-    }
-    let mut b = Brain(
-        Command::new("wsl.exe")
-            .creation_flags(0x08000000)
-            .args([
-                "-d",
-                "Ubuntu-22.04",
-                "--cd",
-                "/home/mrzaizai2k/code_bao/SkyAgent",
-                "--exec",
-                "bash",
-                "-c",
-                &include_str!("../brain.sh").replace('\r', ""),
-            ])
-            .env("FREEFALL_OWNER_TOKEN", token)
-            .env("WSLENV", "FREEFALL_OWNER_TOKEN/u")
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?,
-    );
-    for _ in 0..80 {
-        if STOP.load(SeqCst) || b.0.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+
+unsafe extern "system" fn protect_dialog(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    _: usize,
+    _: isize,
+    data: isize,
+) -> i32 {
+    if msg == TDN_CREATED as u32 {
+        unsafe {
+            *(data as *mut bool) = exclude(hwnd as isize).is_ok();
         }
-        if port(8765) {
-            return Ok(b);
-        }
-        std::thread::sleep(D::from_millis(100));
     }
-    Err("Brain not running".into())
+    0
 }
+
 fn consent(hwnd: isize, task: &str) -> bool {
     let body: Vec<_> = format!(
         "Task: {task}\n\nFrames go to ChatGPT and local Dexter. Any manual input stops Drive."
@@ -76,16 +59,19 @@ fn consent(hwnd: isize, task: &str) -> bool {
         nButtonID: 101,
         pszButtonText: windows_sys::w!("Allow once"),
     }];
+    let mut protected = false;
     let cfg = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as _,
         hwndParent: hwnd as _,
-        pszWindowTitle: windows_sys::w!("SkyAgent • Drive"),
+        pszWindowTitle: windows_sys::w!("SkyAgent · Drive"),
         pszMainInstruction: windows_sys::w!(
             "SkyAgent will control your mouse and keyboard on the whole screen"
         ),
         pszContent: body.as_ptr(),
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         nDefaultButton: 2,
+        pfCallback: Some(protect_dialog),
+        lpCallbackData: (&mut protected as *mut bool) as isize,
         cButtons: 1,
         pButtons: buttons.as_ptr(),
         ..Default::default()
@@ -98,6 +84,7 @@ fn consent(hwnd: isize, task: &str) -> bool {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ) == 0
+            && protected
             && answer == 101
     }
 }
@@ -113,14 +100,8 @@ fn guard(mut events: Vec<UserEvent>, drive: bool, stop: bool) -> Vec<UserEvent> 
     }
     events
 }
-fn session(task: &str, drive_window: Option<isize>, notify: impl Fn(String) -> R<()>) -> R<()> {
+fn session(task: &str, drive: bool, token: String, notify: impl Fn(String) -> R<()>) -> R<()> {
     let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
-    let drive = drive_window.is_some();
-    if let Some(hwnd) = drive_window {
-        if !consent(hwnd, task) {
-            return Err("Cancelled".into());
-        }
-    }
     win::init()?;
     let monitor = win::monitor::Monitor::start()?;
     if drive {
@@ -141,14 +122,16 @@ fn session(task: &str, drive_window: Option<isize>, notify: impl Fn(String) -> R
         cfg.drive_consent = true;
         cfg.mode = Mode::Drive;
     }
-    let token = owner::random_hex()?;
-    let _brain = launch(&token)?;
     cfg.owner_token = Some(token);
-    let ws = WsTransport::connect("ws://127.0.0.1:8765/v1/session", D::from_secs(4))?;
+    let ws = WsTransport::connect(BRAIN_URL, D::from_secs(4))?;
     let mut c = Client::new(cfg, ws, win::backends(None, false)?);
     c.set_user_monitor(Box::new(move || {
         guard(monitor.drain(), drive, STOP.load(SeqCst))
     }));
+    run_task(c, task, notify)
+}
+
+fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R<()>) -> R<()> {
     let created = c.start(D::from_secs(5))?;
     if disclosure::recipients(&created, &disclosure::env_base_url) != ["OpenAI"] {
         return Err("Unexpected screen recipient".into());
@@ -200,7 +183,7 @@ fn session(task: &str, drive_window: Option<isize>, notify: impl Fn(String) -> R
                 return Err("Task stopped".into());
             }
             Some(BrainEvent::ConfirmRequest(r)) => {
-                return Err(format!("Confirmation required • denied: {}", r.summary));
+                return Err(format!("Confirmation required · denied: {}", r.summary));
             }
             Some(BrainEvent::Error(e)) => return Err(e.message),
             _ => {}
@@ -218,11 +201,56 @@ fn stop() {
     STOP.store(true, SeqCst)
 }
 #[tauri::command]
+fn readiness(services: tauri::State<'_, Services>) -> R<()> {
+    services.token().map(|_| ())
+}
+
+struct WindowLayout {
+    size: tauri::PhysicalSize<u32>,
+    position: tauri::PhysicalPosition<i32>,
+}
+
+impl WindowLayout {
+    fn save(window: &tauri::WebviewWindow) -> tauri::Result<Self> {
+        Ok(Self {
+            size: window.inner_size()?,
+            position: window.outer_position()?,
+        })
+    }
+
+    fn shrink(&self, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+        let monitor = window
+            .current_monitor()?
+            .ok_or(tauri::Error::WindowNotFound)?;
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let edge = (14.0 * scale) as i32;
+        window.set_decorations(false)?;
+        window.set_size(tauri::LogicalSize::new(180.0, 52.0))?;
+        let size = window.outer_size()?;
+        window.set_position(tauri::PhysicalPosition::new(
+            work.position.x + work.size.width as i32 - size.width as i32 - edge,
+            work.position.y + edge,
+        ))?;
+        window.eval("document.body.classList.add('working')")
+    }
+
+    fn restore(self, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+        let ui = window.eval("document.body.classList.remove('working')");
+        let decorations = window.set_decorations(true);
+        let size = window.set_size(self.size);
+        let position = window.set_position(self.position);
+        ui.and(decorations).and(size).and(position)
+    }
+}
+
+#[tauri::command]
 async fn run(
     window: tauri::WebviewWindow,
     task: String,
     drive: bool,
     updates: Channel<String>,
+    services: tauri::State<'_, Services>,
 ) -> R<()> {
     if task.trim().is_empty() || task.len() > 500 || task.chars().any(char::is_control) {
         return Err("Enter a single task".into());
@@ -232,18 +260,57 @@ async fn run(
         return Err("Busy".into());
     }
     STOP.store(false, SeqCst);
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        session(&task, drive.then_some(hwnd), |s| {
-            updates.send(s).map_err(|e| e.to_string())
-        })
-    })
+    let result = async {
+        let token = services.token()?;
+        if drive {
+            let consent_task = task.clone();
+            if !tauri::async_runtime::spawn_blocking(move || consent(hwnd, &consent_task))
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Cancelled".into());
+            }
+        }
+        if STOP.load(SeqCst) {
+            return Err("Stopped".into());
+        }
+        let layout = WindowLayout::save(&window).map_err(|e| e.to_string())?;
+        let result = match layout.shrink(&window) {
+            Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+                session(&task, drive, token, |s| {
+                    updates.send(s).map_err(|e| e.to_string())
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result),
+            Err(e) => Err(e.to_string()),
+        };
+        let restored = layout.restore(&window).map_err(|e| e.to_string());
+        result.and(restored)
+    }
     .await;
     BUSY.store(false, SeqCst);
-    result.map_err(|e| e.to_string())?
+    result
 }
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![run, stop])
+        .setup(|app| {
+            let local = std::path::PathBuf::from(
+                std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?,
+            );
+            let local = local.join("SkyAgent");
+            std::fs::create_dir_all(&local)?;
+            app.manage(Services::start());
+            let window =
+                tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                    .data_directory(local.join("webview"))
+                    .build()?;
+            exclude(window.hwnd()?.0 as isize)?;
+            window.show()?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![run, stop, readiness])
         .on_window_event(|_, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if BUSY.load(SeqCst) {
@@ -252,24 +319,55 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("SkyAgent");
+        .build(tauri::generate_context!())
+        .expect("SkyAgent")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<Services>().shutdown();
+            }
+        });
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "Shares desktop with ChatGPT, requires WSL brain and Dexter"]
-    fn dry_run() {
-        session(
-            "Press Windows key and I together once to open Settings, then finish immediately without waiting for a new frame",
-            None,
-            |s| {
-                println!("{s}");
+    #[ignore = "Requires local WSL services and signed-in Codex; sends only a fixture JPEG"]
+    fn warm_dry_run_timings() {
+        let started = Instant::now();
+        let services = Services::start();
+        let mut last_status = String::new();
+        let token = loop {
+            match services.token() {
+                Ok(token) => break token,
+                Err(e) => {
+                    if e != last_status {
+                        println!("{e}");
+                        last_status.clone_from(&e);
+                    }
+                    assert!(started.elapsed() < D::from_secs(180), "{e}");
+                    std::thread::sleep(D::from_millis(200));
+                }
+            }
+        };
+        println!("services ready: {:.3} s", started.elapsed().as_secs_f64());
+        for run in 1..=2 {
+            let start = Instant::now();
+            let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+            cfg.owner_token = Some(token.clone());
+            cfg.mode = Mode::DryRun;
+            let ws = WsTransport::connect(BRAIN_URL, D::from_secs(4)).unwrap();
+            let (backends, handles) = freefall_client_core::fakes::backends(None);
+            run_task(Client::new(cfg, ws, backends), "open Settings", |step| {
+                println!("{step}");
                 Ok(())
-            },
-        )
-        .unwrap()
+            })
+            .unwrap();
+            assert!(handles.posted.borrow().is_empty());
+            println!(
+                "open Settings dry-run {run}: {:.3} s",
+                start.elapsed().as_secs_f64()
+            );
+        }
     }
     #[test]
     fn takeover() {

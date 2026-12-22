@@ -258,7 +258,8 @@ MAX_TALK_S = 120
 
 
 class Session:
-    def __init__(self, cfg, ws=None, task_ids=None):
+    def __init__(self, cfg, ws=None, task_ids=None, *, provider_warmed=False):
+        self.provider_warmed = provider_warmed
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
@@ -505,7 +506,7 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
-        if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
+        if not self.provider_warmed and self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
 
     async def warm_provider(self):

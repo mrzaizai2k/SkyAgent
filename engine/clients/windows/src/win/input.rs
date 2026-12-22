@@ -19,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -83,6 +84,78 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+fn our_window(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    // WebView2 can host the child HWND in a different process.
+    let ancestors = unsafe { [h, GetAncestor(h, GA_ROOT), GetAncestor(h, GA_ROOTOWNER)] };
+    ancestors.into_iter().any(|w| !w.0.is_null() && probe::pid_of(w) == std::process::id())
+}
+
+fn pointer_blocked(point: POINT) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(point);
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        our_window(hit)
+            || (GetGUIThreadInfo(thread, &mut gui).is_ok() && our_window(gui.hwndCapture))
+    }
+}
+
+fn batch_hits_our_window(records: &[Record], screen: keys::VirtualScreen) -> bool {
+    let mut point = POINT::default();
+    let cursor = unsafe { GetCursorPos(&mut point) }.is_ok().then_some(point);
+    batch_hits(records, screen, cursor, pointer_blocked)
+}
+
+fn batch_hits(
+    records: &[Record],
+    screen: keys::VirtualScreen,
+    mut point: Option<POINT>,
+    blocked: impl Fn(POINT) -> bool,
+) -> bool {
+    for record in records {
+        if let Record::Mouse { dx, dy, flags, .. } = *record {
+            if flags & keys::MOUSEEVENTF_MOVE != 0 {
+                point = Some(POINT {
+                    x: screen[0] + ((i64::from(dx) * i64::from(screen[2])) >> 16) as i32,
+                    y: screen[1] + ((i64::from(dy) * i64::from(screen[3])) >> 16) as i32,
+                });
+            }
+            if point.is_none_or(&blocked) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_cursor_and_each_mouse_destination_in_a_batch() {
+        let screen = [-100, 0, 200, 100];
+        let protected = |point: POINT| point.x >= 40;
+        let movement = |x| Record::Mouse {
+            dx: keys::absolute(x, screen[0], screen[2]).unwrap(),
+            dy: keys::absolute(5.0, screen[1], screen[3]).unwrap(),
+            data: 0,
+            flags: keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE,
+        };
+        let down = Record::Mouse { dx: 0, dy: 0, data: 0, flags: 2 };
+        let cursor = Some(POINT { x: 45, y: 5 });
+        assert!(batch_hits(&[down.clone()], screen, cursor, protected));
+        assert!(batch_hits(&[movement(-10.0), down.clone(), movement(40.0)], screen, cursor, protected));
+        assert!(!batch_hits(&[movement(39.0), down], screen, cursor, protected));
+    }
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
     let msgs = background::messages(events)?;
     let mut focus: Option<HWND> = None;
@@ -95,6 +168,9 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 // SAFETY: plain queries; the result is checked before use.
                 let h = unsafe { WindowFromPoint(screen) };
+                if our_window(h) {
+                    return Err("input: SkyAgent window is protected".into());
+                }
                 if !owned_by(h, target) {
                     return Err("off_target_window".into());
                 }
@@ -112,6 +188,9 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 };
                 // SAFETY: as above.
                 let h = unsafe { WindowFromPoint(screen) };
+                if our_window(h) {
+                    return Err("input: SkyAgent window is protected".into());
+                }
                 if !owned_by(h, target) {
                     return Err("off_target_window".into());
                 }
@@ -257,12 +336,20 @@ impl WinInput {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let mut blocked = false;
         let driven = keys::drive(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut |records, cleanup| {
+                // Releasing already-held inputs must still work after refusal or takeover.
+                if !cleanup && batch_hits_our_window(records, screen) {
+                    blocked = true;
+                    return 0;
+                }
+                send(records)
+            },
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -270,6 +357,9 @@ impl WinInput {
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        if blocked {
+            return Err("input: SkyAgent window is protected".into());
+        }
         driven?;
         Ok("hid-events")
     }

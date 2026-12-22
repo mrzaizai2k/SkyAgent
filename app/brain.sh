@@ -1,8 +1,49 @@
 set -eu
-export FREEFALL_CODEX_BIN=$(ls -1v ~/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex | tail -1)
-test -x "$FREEFALL_CODEX_BIN"
-test -n "$FREEFALL_OWNER_TOKEN"
-brain-venv/bin/freefall serve --host 127.0.0.1 --port 8765 --provider chatgpt:gpt-6-luna --pointer dexter:ws://127.0.0.1:8766/ws &
-brain=$!
-trap 'kill -TERM "$brain" 2>/dev/null || true; wait "$brain" || true' EXIT
-read -r ignored || true
+if [ "$1" = "~" ]; then cd "$HOME/code_bao/SkyAgent"; else cd "$1"; fi
+shift
+case "$1" in
+brain)
+    shift
+    : "${FREEFALL_OWNER_TOKEN:?}"
+    if [ -z "${FREEFALL_CODEX_BIN:-}" ]; then
+        FREEFALL_CODEX_BIN=$(command -v codex || true)
+        if [ -z "$FREEFALL_CODEX_BIN" ]; then
+            for candidate in ~/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex; do
+                if [ -x "$candidate" ]; then FREEFALL_CODEX_BIN=$candidate; fi
+            done
+        fi
+    fi
+    export FREEFALL_CODEX_BIN SKYAGENT_WARM=1
+    export TMPDIR="$PWD/brain-venv/tmp" PYTHONDONTWRITEBYTECODE=1
+    export FREEFALL_DATA_DIR="$PWD/brain-venv/data" SKYAGENT_CONTROL_DIR="$PWD/brain-venv/control"
+    mkdir -p "$TMPDIR"
+    set -- brain-venv/bin/freefall serve --host 127.0.0.1 --port 8765 --provider chatgpt:gpt-6-luna --pointer dexter:ws://127.0.0.1:8766/ws
+    log=brain.log
+    ;;
+dexter)
+    shift
+    log=dexter.log
+    if [ "$#" -eq 0 ]; then
+        set -- dexter/src/server/.venv/bin/dexter-server serve --host 127.0.0.1 --port 8766 --device cuda:0 --keep-running
+    fi
+    ;;
+esac
+setsid "$@" </dev/null >>"$log" 2>&1 &
+pid=$!
+cleanup() {
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for _ in {1..20}; do
+        kill -0 -- "-$pid" 2>/dev/null || break
+        sleep .1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 0' TERM HUP INT
+while kill -0 "$pid" 2>/dev/null; do
+    if read -r -t 0.25 ignored; then break; else
+        status=$?
+        if [ "$status" -eq 1 ]; then break; fi
+    fi
+done

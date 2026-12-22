@@ -363,7 +363,7 @@ pub fn require_on_target(
 
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
-/// SendInput batches split at sleeps. `send` returns how many records
+/// SendInput batches split at sleeps. `send` gets a cleanup flag and returns how many records
 /// Windows accepted. `held` follows each event whose records all went out.
 /// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
 /// everything the agent holds, including a key left down in the middle of
@@ -377,7 +377,7 @@ pub fn drive(
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
     held: &mut Held,
-    send: &mut dyn FnMut(&[Record]) -> usize,
+    send: &mut dyn FnMut(&[Record], bool) -> usize,
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -396,7 +396,7 @@ pub fn drive(
                 let release = release_records(held, screen, layout);
                 held.clear();
                 if !release.is_empty() {
-                    send(&release);
+                    send(&release, true);
                 }
                 return Err(e);
             }
@@ -410,7 +410,7 @@ pub fn drive(
         let sent = if batch.is_empty() {
             0
         } else {
-            send(&batch).min(batch.len())
+            send(&batch, false).min(batch.len())
         };
         let mut left = sent;
         let mut dangling = Vec::new();
@@ -429,7 +429,7 @@ pub fn drive(
             release.extend(release_records(held, screen, layout));
             held.clear();
             if !release.is_empty() {
-                send(&release);
+                send(&release, true);
             }
             return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
         }
@@ -896,7 +896,7 @@ mod tests {
             SCREEN,
             &us,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 down.extend_from_slice(b);
                 b.len()
             },
@@ -932,7 +932,7 @@ mod tests {
             SCREEN,
             &layout_of(layout),
             held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 sent.extend_from_slice(b);
                 b.len()
             },
@@ -984,7 +984,7 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 sent.push(b.to_vec());
                 b.len()
             },
@@ -1063,7 +1063,7 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 sent.push(b.to_vec());
                 b.len()
             },
@@ -1111,7 +1111,7 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 sent.push(b.to_vec());
                 if sent.len() == 2 {
                     stop.set(true); // the user presses Esc while 'b' goes out
@@ -1218,7 +1218,7 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 typed += 1;
                 if typed == 3 {
                     front.set(2); // another app comes to the front after 'l'
@@ -1279,7 +1279,7 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, _cleanup| {
                 sent.set(sent.get() + 1);
                 b.len()
             },
@@ -1314,8 +1314,9 @@ mod tests {
             SCREEN,
             &no_layout,
             &mut held,
-            &mut |b| {
+            &mut |b, cleanup| {
                 sent.push(b.to_vec());
+                assert_eq!(cleanup, !first);
                 if std::mem::take(&mut first) { 2 } else { b.len() }
             },
             &mut |_| {},
@@ -1353,7 +1354,7 @@ mod tests {
                 SCREEN,
                 &no_layout,
                 &mut held,
-                &mut |_| {
+                &mut |_, _cleanup| {
                     calls += 1;
                     0
                 },
