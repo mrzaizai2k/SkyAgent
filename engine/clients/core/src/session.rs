@@ -340,7 +340,16 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.screen_drive() {
+            self.b.ax.remember_apps(true);
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// More words for the task that is running (`add`): the brain plans again
+    /// with them instead of starting a new task.
+    pub fn add_text(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "add": true }))
     }
 
     pub fn enable_task_capture(&mut self) {
@@ -490,6 +499,7 @@ impl<T: Transport> Client<T> {
         if self.screen_drive() {
             if self.fronts.back().map(|v| v.1) != Some(front) {
                 self.generation = seq;
+                self.b.ax.remember_apps(false);
                 self.tables.clear();
                 self.last_table = None;
             }
@@ -644,6 +654,11 @@ impl<T: Transport> Client<T> {
                     }
                     _ => (Vec::new(), None),
                 };
+                let state = match &q.app {
+                    // Only the app that was asked for, never what else is open.
+                    Some(name) if self.screen_drive() => self.b.ax.app_state(name),
+                    _ => None,
+                };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
@@ -655,6 +670,7 @@ impl<T: Transport> Client<T> {
                         app,
                         elements,
                         frame,
+                        state,
                     },
                 )?;
             }

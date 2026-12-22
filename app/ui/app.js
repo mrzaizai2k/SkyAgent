@@ -30,9 +30,16 @@ async function waitReady(){
 $("form").onsubmit=async e=>{
  e.preventDefault();
  const task=$("task").value.trim();
- if(busy || !task)return;
+ if(!task)return;
+ if(busy){
+  // Mid-task: the words join the running task, like a message to Claude.
+  try{await invoke("add",{text:task});$("task").value="";$("step").textContent="Added: "+task}
+  catch(err){$("step").textContent=String(err)}
+  return;
+ }
  busy=true;stopped=false;
  document.body.classList.add("busy");
+ $("task").value="";$("task").placeholder="Add a message…";
  message("");
  $("step").textContent="Thinking…";
  const start=performance.now();
@@ -56,6 +63,7 @@ $("form").onsubmit=async e=>{
  finally{
   clearInterval(timer);tick();
   busy=false;document.body.classList.remove("busy");
+  $("task").placeholder="Control computer";
   $("task").focus();
  }
 };

@@ -219,6 +219,10 @@ class DexterPointer:
             x, y, r, b = front[1]
             if all(type(v) is int for v in front[1]) and 0 <= x < r <= frame.width and 0 <= y < b <= frame.height:
                 return x, y, r, b
+        if front is None and frame.width > 0 and frame.height > 0:
+            # Nothing is in front (every window closed): the desktop and the
+            # taskbar are the whole screen.
+            return (0, 0, frame.width, frame.height)
         raise PointerError("missing foreground window")
 
     def _view_bounds(self, frame):

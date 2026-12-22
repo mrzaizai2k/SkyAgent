@@ -7,6 +7,7 @@ import re
 import uuid
 from contextlib import suppress
 from io import BytesIO
+from statistics import fmean, median
 
 from PIL import Image
 from .. import draw
@@ -85,31 +86,66 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now):
+# How much a target may differ between two pictures and still be the same thing:
+# the picture's own compression noise, or a slight highlight under the pointer.
+SAME_SHIFT = 24  # the whole spot became this much lighter or darker (0..255)
+SAME_NOISE = 6.0  # mean difference once that shift is taken out
+AROUND = (64, 28)  # half size of the wider spot, which must hold still too
+
+
+def _spot(im, box) -> bytes:
+    """That part of a picture in gray, clipped to the picture."""
+    x0, y0, x1, y1 = box
+    return im.crop((max(0, x0), max(0, y0), min(im.width, x1), min(im.height, y1))).convert("L").tobytes()
+
+
+def _alike(a: bytes, b: bytes) -> tuple[bool, str]:
+    if len(a) != len(b) or not a:
+        return False, "outside the picture"
+    diff = [q - p for p, q in zip(a, b)]
+    shift = median(diff)
+    left = fmean(abs(d - shift) for d in diff)
+    return abs(shift) <= SAME_SHIFT and left <= SAME_NOISE, f"shift {shift:.0f}, difference {left:.1f}"
+
+
+def stale(cmd, frame, latest, now) -> str:
+    """Why the target can no longer be trusted, "" when it still can."""
     if cmd.verb in ELEMENT_REF_VERBS:
-        return False  # the client re-reads the element itself before acting
+        return ""  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
-        return False  # posts no input; its zoom comes from the turn's own frame (public #938)
+        return ""  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
-        return False
+        return ""
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
         latest.height,
         latest.meta.get("display"),
     ):
-        return True
+        return "the screen size or display changed"
     if frame.jpeg == latest.jpeg:
-        return False
+        return ""
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
 
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+    def box(dx, dy):
+        return (min(x, u) - dx, min(y, v) - dy, max(x, u) + dx + 1, max(y, v) + dy + 1)
 
-    return pixels(frame) != pixels(latest)
+    with Image.open(BytesIO(frame.jpeg)) as old, Image.open(BytesIO(latest.jpeg)) as new:
+        near = box(8, 8)
+        if old.crop(near).tobytes() == new.crop(near).tobytes():
+            return ""
+        if "x2" in cmd.args:
+            return "something changed along the drag"  # too large an area to judge by its average
+        # Not the same to the last pixel. In the same window, with the same
+        # look here and around it, it is still the same target.
+        if frame.meta.get("foreground") != latest.meta.get("foreground"):
+            return "the target changed and another window is in front"
+        same, how = _alike(_spot(old, near), _spot(new, near))
+        if not same:
+            return f"the target changed ({how})"
+        same, how = _alike(_spot(old, box(*AROUND)), _spot(new, box(*AROUND)))
+        return "" if same else f"what is around the target changed ({how})"
 
 
 def _reported_name(name: str) -> str:
@@ -198,6 +234,23 @@ class WireGate(SafetyGate):
             return True
         return False
 
+    async def typing_undoable(self, cmd, verdict, target) -> bool:
+        """One plain line typed into a box Windows confirms (not a password):
+        nothing is sent until Return, which is checked on its own. No AI look.
+        Only when the risk score alone asked, never for a rule or a named target."""
+        if cmd.verb != "type" or target or self.held_keys() or self.mouse_held():
+            return False
+        if not verdict.reason.startswith("risk ") or ALWAYS_ASK.search(verdict.reason):
+            return False
+        text = cmd.args["text"]
+        if not text or any(not ch.isprintable() for ch in text):
+            return False
+        if not await self.box("text", cmd.raw):
+            return False
+        if telemetry := getattr(self.s, "telemetry", None):
+            telemetry.event("check", text=f"type ({len(text)} characters) -> safe: Windows shows a text box has the keyboard")
+        return True
+
     async def box(self, kind: str, summary: str) -> bool:
         """What Windows says about the box that has the keyboard. Answered by
         the app itself; the user sees nothing."""
@@ -220,7 +273,11 @@ class WireGate(SafetyGate):
         """Ask the model about the step on a picture taken after the last line."""
         s = self.s
         seen = s.ring.newest()
-        if seen is not None:
+        # Wait for a newer picture only if something ran after this one was
+        # taken: the first step of a plan is judged on the screen as it is,
+        # with no 2 s wait for a picture that would show the same thing.
+        acted = getattr(s, "acted_t", None)
+        if seen is not None and acted is not None and seen.t <= acted:
             await s.ring.wait_for(lambda f: f.seq > seen.seq, 2)
         task = s.tasks.get(s.current) if s.current else None
         judged = await judge(
@@ -251,6 +308,9 @@ class WireGate(SafetyGate):
         held = " (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""
         say = ""
         if self.judge_provider is not None:
+            if await self.typing_undoable(cmd, verdict, target):
+                await s.label("Working")
+                return True
             if await self.focus_ok(cmd, verdict):
                 await s.label("Working")
                 return True
@@ -384,6 +444,15 @@ class WireSink(Executor):
         newest = s.ring.newest()
         return newest if front and newest is not None and newest.meta.get("foreground") == front else frame
 
+    def acted(self, cmd) -> None:
+        """look() waits for a picture taken after this."""
+        if cmd.verb in MUTATING:
+            self.s.acted_t = self.s.clock.now()
+
+    def refused(self, cmd, why: str) -> None:
+        if telemetry := getattr(self.s, "telemetry", None):
+            telemetry.event("check", text=f"{cmd.verb} refused: {why}")
+
     async def execute(self, cmd, frame):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
@@ -397,6 +466,7 @@ class WireSink(Executor):
             await s.publish_tasks()
         if s.local:
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
+            self.acted(cmd)
             res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
@@ -404,7 +474,8 @@ class WireSink(Executor):
         s.validate_mode(s.mode)
         if cmd.verb in ("type", "press") and s.screen_drive:
             frame = await self.latest_of(frame)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        if why := stale(cmd, frame, s.ring.newest(), s.clock.now()):
+            self.refused(cmd, why)
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -445,9 +516,15 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
+        before = getattr(s, "acted_t", None)
+        self.acted(cmd)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
-            return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+            error = (reply or {}).get("error") or "no acknowledgement"
+            if error == "stale_target":
+                s.acted_t = before  # the app sent nothing
+                self.refused(cmd, "Windows: another window is in front, or something covers the target")
+            return ExecResult(cmd, error=error)
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))

@@ -169,6 +169,7 @@ pub struct WinAx {
     /// Which processes are WebView2, asked once per read.
     webviews: std::collections::HashMap<u32, bool>,
     last: Vec<UiaElement>,
+    apps: super::apps::Watch,
 }
 
 impl WinAx {
@@ -228,6 +229,7 @@ impl WinAx {
                 store: Vec::new(),
                 webviews: Default::default(),
                 last: Vec::new(),
+                apps: Default::default(),
             })
         }
     }
@@ -355,6 +357,12 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn remember_apps(&mut self, fresh: bool) {
+        self.apps.remember(fresh);
+    }
+    fn app_state(&mut self, name: &str) -> Option<freefall_client_core::protocol::AppState> {
+        self.apps.state(name)
+    }
     fn foreground(&self) -> Option<Foreground> {
         foreground()
     }

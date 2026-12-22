@@ -58,6 +58,7 @@ GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex", "claude-code"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
+_BACKGROUND: set = set()  # background learning, kept until done
 _OWNER_HISTORY: list = []  # SkyAgent connects anew for each task: its follow-ups live here, until it quits
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
@@ -828,7 +829,16 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
-                if spoken:
+                add = d.get("add", False)
+                if not isinstance(add, bool) or (add and (replay or spoken or required)):
+                    raise ValueError("invalid add flag")
+                running = self.planning
+                if add and running is not None and self.job is not None and not self.job.done():
+                    # Typed in the bar while a task runs: the task takes it in
+                    # and plans again, like a message to Claude mid-task.
+                    running.add_message(d["text"])
+                    await self.emit("say", text=f"Added: {d['text']}")
+                elif spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
@@ -1213,6 +1223,34 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
+    def learn_in_background(self, store, last, outcome: str) -> None:
+        """After every task: keep the steps of a finished one, or ask a quick
+        model for a note about one that did not finish. Never waited for; a
+        failure here changes nothing. SKYAGENT_LEARNER picks the model
+        (empty: the planner's); SKYAGENT_LEARN=0 turns it off."""
+        if os.environ.get("SKYAGENT_LEARN", "1") == "0":
+            return
+
+        async def run():
+            try:
+                if last.status == "done":
+                    if await asyncio.to_thread(store.save_recipe, last) and (t := getattr(self, "telemetry", None)):
+                        t.event("learned", text=f"saved the steps of: {last.title}")
+                    return
+                if last.status in ("asked", "stopped by user") or not last.steps:
+                    return
+                provider = get_provider(os.environ.get("SKYAGENT_LEARNER") or self.cfg.provider, self.cfg)
+                provider.answer_only = True
+                note = await store.save_note(provider, last, outcome)
+                if note and (t := getattr(self, "telemetry", None)):
+                    t.event("learned", text=f"note: {note}")
+            except Exception:
+                pass
+
+        task = asyncio.create_task(run())
+        _BACKGROUND.add(task)
+        task.add_done_callback(_BACKGROUND.discard)
+
     def learned(self):
         """What the user taught SkyAgent (learned.py), only in the app's own session."""
         path = os.environ.get("SKYAGENT_LEARNED")
@@ -1375,8 +1413,9 @@ class Session:
                         else f"not finished ({result.status})"
                     )
                 self.remember(t, outcome)
-                if t.id in self.user_tasks and self.learned() is not None:
+                if t.id in self.user_tasks and (store := self.learned()) is not None:
                     learned.LAST = learned.Last(t.title, result.status, learned.steps_from(b.confirmed))
+                    self.learn_in_background(store, learned.LAST, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
@@ -1683,6 +1722,17 @@ class Session:
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    async def app_state(self, name: str) -> dict | None:
+        """What Windows says about the app of that name: {known, running,
+        windows}. None when this client cannot tell. No other app is named."""
+        if "ax.query" not in self.capabilities or not self.screen_drive:
+            return None
+        key = "ax_" + uuid.uuid4().hex
+        state = (await self.request(key, "ax.query", 1.0, query_id=key, app=name) or {}).get("state")
+        if not isinstance(state, dict) or type(state.get("windows")) is not int:
+            return None
+        return state
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard

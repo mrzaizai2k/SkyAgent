@@ -22,6 +22,7 @@ from collections import Counter
 
 from ..commands import Command, element_name, parse_line, quote
 from ..elements import ACTIONABLE, TEXT_FIELDS
+from ..brain.loop import PLAN_CHANGED
 from ..providers.base import Message
 
 STEER_VERBS = {"tap", "expect", "hard"}
@@ -29,12 +30,17 @@ MAX_PLANS = 3  # new plans after the first, per task
 EXPECT_S = 2.0
 LOADING_S = 6.0  # after open, or a line that may load an app or page
 LOOK_S = 8.0
+CLOSING_S = {"closed": 2.5, "quit": 10.0}  # an app needs a moment to end
 MAX_LOOKS = 5
 REST_S = 0.35  # a picture unchanged this long is at rest
 # Pressed by name through Windows; anything else gets a real click on it.
 PRESSED = {
     "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
     "AXTab", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+}
+CONTROLS = {
+    "AXButton", "AXTab", "AXRadioButton", "AXMenuButton", "AXPopUpButton", "AXSearchField", "AXTextField", "AXTextArea",
+    "button", "tab", "radio", "field",
 }
 _OPEN_ONLY = re.compile(r"^\s*(please\s+)?(open|launch|start|go to|mở|vào)\b(?!.*\b(and|then|to|rồi|và)\b)[^,;]*$", re.I)
 
@@ -335,6 +341,13 @@ class Steering:
             sub = Command("point", {"text": f'Click "{name}"'}, f'point "Click \\"{name}\\""', cmd.index)
             await self._dispatch(sub, timing, f)
             self._last_did = f"tap {quote(name)}"
+            if (timing.extra.get("miss") or timing.extra.get("error")) and not self.killswitch.stopped:
+                # The pointer model aimed somewhere else; the planner sees the
+                # picture itself, and a second tap would aim there again.
+                self.feedback.append(
+                    f"The pointer model could not find {quote(name)}. Do not tap it again: if you see it in "
+                    "the new screenshot, write click X Y on its centre, then go on with the rest of your plan."
+                )
             return
         await self.new_plan(cmd, timing, f"nothing on the screen is named {quote(name)}")
 
@@ -355,9 +368,66 @@ class Steering:
         self._log("spent", part="waiting", s=self.clock.now() - began)
         self._steered(cmd, timing, "ok")
 
+    async def _gone(self, cmd) -> tuple[bool | None, str]:
+        """`expect "Teams" closed` / `quit`, answered by Windows. None: it
+        cannot tell (a name it never saw), so the model looks."""
+        name, how = cmd.args["text"], cmd.args["gone"]
+        began, there = self.clock.now(), ""
+        while not self._stopping():
+            state = await self.executor.s.app_state(name)
+            late = self.clock.now() - began
+            if state is not None and state.get("known"):
+                left, runs = state["windows"], state.get("running")
+                if how == "quit" and runs is None:
+                    return None, ""  # a page or a document is not a program
+                if not left and (how == "closed" or runs is False):
+                    return True, ""
+                there = (
+                    f"{quote(name)} still has {left} open window{'s' * (left != 1)}" if left
+                    else f"{quote(name)} has no window but still runs (look for its icon in the system tray)"
+                )
+                if late >= CLOSING_S[how]:
+                    return False, there
+            elif state is None or late >= 0.6:
+                return None, ""
+            await asyncio.sleep(0.12)
+        return None, ""
+
+    def _user_words(self) -> set[str]:
+        """Every word the user said for this task: the task, what was added
+        while it ran, and the last tasks before it (this one may follow up)."""
+        before = [q for q, _, user in list(self.executor.s.history)[-3:] if user]
+        return {w for text in (self.task or "", *self.transcript, *before) for w in _plain(text)}
+
+    def _proved_open(self, table, want: str) -> bool:
+        """After `open "Teams"`: Teams is in front and has the button or tab
+        that was expected. Never for a word of the user's own task: a chat in
+        a list is not an open chat."""
+        app = self._last_did.removeprefix("open ").strip("\"' ")
+        if table is None or not self._last_did.startswith("open ") or not _norm(app):
+            return False
+        if set(_plain(want)) & self._user_words():
+            return False
+        whole = re.compile(rf"(?<!\w){re.escape(_norm(app))}(?!\w)")
+        return any(whole.search(title) for title in open_now(table, titles_only=True)) and any(
+            el["role"] in CONTROLS and _norm(element_name(el)) == want for el in table.elements.values()
+        )
+
     async def _expect(self, cmd, timing, frame) -> None:
         """Windows' own names first, as they arrive. The model looks at the
         picture as soon as it rests, and again when it changed after a "no"."""
+        gone_how, expected = cmd.args.get("gone"), cmd.args["text"]
+        if gone_how:
+            began = self.clock.now()
+            gone, there = await self._gone(cmd)
+            self._log("spent", part="checking", s=self.clock.now() - began)
+            if self._stopping():
+                return self._not_run(cmd)
+            if gone:
+                return self._passed(cmd, timing, f"{gone_how}, says Windows", self.ring.newest())
+            if gone is False:
+                return await self.new_plan(cmd, timing, there)
+            expected = f"no window of {quote(expected)} is open any more"
         want, before = _norm(cmd.args["text"]), self._before
         began, after = self.clock.now(), self._last_dispatch_t
         place = place_of(cmd.args["text"])
@@ -378,6 +448,8 @@ class Steering:
                 table = None
                 if self.elements is not None and f is not None:
                     table = await self.elements.wait_for(f.seq, f.width, f.height, 0.02, self._since(f, after))
+                if gone_how:
+                    table = None  # a name on the screen says nothing about what is gone
                 same = f is not None and f.meta.get("foreground") == self._before_front
                 facts = open_now(table) - self._was_open if same else open_now(table, titles_only=True)
                 whole = re.compile(rf"(?<!\w){re.escape(place)}(?!\w)")
@@ -398,7 +470,9 @@ class Steering:
                     # In another window everything is new, so only the name of
                     # what was opened counts there, not a chat in its list.
                     if f.meta.get("foreground") != self._before_front:
-                        proved = self._last_did.startswith("open ") and want in _norm(self._last_did)
+                        proved = (
+                            self._last_did.startswith("open ") and want in _norm(self._last_did)
+                        ) or self._proved_open(table, want)
                     else:
                         proved = before is not None and not any(want in name for name in before)
                     if proved:
@@ -423,7 +497,7 @@ class Steering:
                         looking = asyncio.create_task(
                             look(
                                 self.gate.judge_provider, task=self.task, did=self._last_did,
-                                expected=cmd.args["text"], frame=f,
+                                expected=expected, frame=f,
                             )
                         )
                 await asyncio.sleep(0.03)
@@ -434,9 +508,13 @@ class Steering:
         why = f"expected {quote(cmd.args['text'])}"
         await self.new_plan(cmd, timing, f"{why}, but {there or 'it is not visible'}", unsure=seen == "unsure")
 
+    def _strong_hints(self) -> list[str]:
+        return [h for h in self.hints if h != FAST_HINT] + [STRONG_HINT]
+
     def _passed(self, cmd, timing, how: str, frame=None) -> None:
         self._unchecked = False
-        self._placed = named_by_user(place_of(cmd.args["text"]), self.task or "")
+        # Something that is gone is no place to type into.
+        self._placed = not cmd.args.get("gone") and named_by_user(place_of(cmd.args["text"]), self.task or "")
         self._failed = frozenset()
         self._seen = frame
         self._log_check(f"{cmd.raw} -> {how}")
@@ -456,7 +534,7 @@ class Steering:
             return
         self._log_check(f"stronger model takes over ({self.strong.name}): {why}")
         self.provider, self.strong = self.strong, None
-        self.hints = [h for h in self.hints if h != FAST_HINT] + [STRONG_HINT]
+        self.hints = self._strong_hints()
 
     def _end_plan(self, why: str) -> None:
         """Nothing written so far may act any more; the model's stream is closed."""
@@ -481,8 +559,12 @@ class Steering:
         if self.plans >= 2:
             self.use_strong("the plan failed twice")
         await self.executor.s.label("Changing plan")
-        self.feedback.append(
-            f"The screen is not what your plan expected: {why}. The rest of that plan was cancelled and did NOT run. "
+        self.feedback.append(self._changed(why))
+
+    @staticmethod
+    def _changed(why: str) -> str:
+        return (
+            f"{PLAN_CHANGED}: {why}. The rest of that plan was cancelled and did NOT run. "
             "The lines marked (ok) above did run: never repeat one that sent, saved or created something. "
             "Look at the new screenshot and write a new plan from here, another way if this one cannot work."
         )
@@ -498,6 +580,8 @@ STEER_PROMPT = """
 Lines that keep your plan and the screen in step:
 tap "Saved Messages"      (press the button, link, chat, tab or field with that visible name, on the screen as it is when the line runs)
 expect "Saved Messages"   (wait until that is open or visible in the right place; if it is not, the rest of your plan is cancelled and you plan again)
+expect "Teams" closed     (Windows itself checks that this app has no open window left; expect "Teams" quit also checks that it is not running in the system tray)
+- After closing or quitting an app, always write one of these two and then done, in the same reply. Write the app's name exactly. Closing a window is "closed"; choosing Quit in the tray menu is "quit".
 - Write every step you can already name in one reply, not one step per reply. Each line runs as soon as you finish it.
 - #N and X Y are only valid for the current screenshot. After a line that changes the screen, use tap "name", keys and type.
 - Never write wait: tap and expect already wait for the screen. For an answer or a page that takes long, write the seconds: expect "summary shown" 60
@@ -507,6 +591,7 @@ expect "Saved Messages"   (wait until that is open or visible in the right place
 - Put expect after every open, and after going to another chat, page, window or menu. It names what proves you are there: the chat's title, the page heading.
 - Always put expect right before you type into or send something from a place you just went to.
 - To find a chat, contact or file, prefer its search: open the app, press ctrl+k or ctrl+f if it has one, type the name, then tap the result.
+- If no app window is open (only the desktop, or an empty element list), start with open: an app, a folder, a website or a Windows Settings page (open "Settings > background"). Never ask the user to show you something.
 - You do the task yourself. Never ask the user to click or open something; say ends the task, so use it only when you need information only the user has.
 - Write done only after an expect that shows the final result, or alone when the screenshot already shows it.
 Example for "send hi to myself on Telegram", with the desktop on screen:

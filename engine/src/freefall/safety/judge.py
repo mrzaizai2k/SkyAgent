@@ -23,8 +23,8 @@ VERDICTS = ("ok", "wrong_target", "harmful", "unsure")
 ALWAYS_ASK = re.compile(
     r"^deletes:|^opens Run|^changes Microsoft Defender|^types text spelled in escape|^starts another|"
     r"too long to check|typed line|"
-    r"\b(delete|remove|erase|trash|format|reset|uninstall|pay|buy|purchase|password|"
-    r"xóa|xoá|gỡ|đặt lại|thanh toán|mua|mật khẩu)\b",
+    r"\b(delete|remove|erase|trash|format|reset|uninstall|unsend|pay|buy|purchase|password|"
+    r"xóa|xoá|gỡ|thu hồi|đặt lại|thanh toán|mua|mật khẩu)\b",
     re.I,
 )
 
@@ -32,7 +32,7 @@ ALWAYS_ASK = re.compile(
 # pays still goes to the user.
 SERIOUS = re.compile(
     r"\b(delet|remov|eras|trash|format(s|ting)? (the|this)|reset|uninstall|pay|paid|buy|purchas|password|shut|restart)|"
-    r"x[óo][aá]|gỡ|thanh toán|mật khẩu",
+    r"x[óo][aá]|gỡ|thu hồi|unsen[dt]|thanh toán|mật khẩu",
     re.I,
 )
 

@@ -78,6 +78,15 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// A task starts (`fresh`) or another window came to the front: note, in
+    /// the background, which apps are there, so `app_state` can tell an app
+    /// that closed from a name that never was one.
+    fn remember_apps(&mut self, _fresh: bool) {}
+    /// Whether the app of that name still runs and has windows. None: this
+    /// client cannot tell.
+    fn app_state(&mut self, _name: &str) -> Option<crate::protocol::AppState> {
+        None
+    }
     /// The control with keyboard focus right now is an editable text field
     /// (`search`: a search or address field). Never true for a password field
     /// or when it cannot be told.

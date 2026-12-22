@@ -28,7 +28,10 @@ needed for a match.
 
 from __future__ import annotations
 
+import glob
+import json
 import math
+import os
 import re
 import unicodedata
 from urllib.parse import quote as quote_url
@@ -239,6 +242,60 @@ _THEME = re.compile(
 )
 
 
+_BOOKMARK_GLOBS = (
+    "*/Microsoft/Edge/User Data/*/Bookmarks",
+    "*/Google/Chrome/User Data/*/Bookmarks",
+    "*/BraveSoftware/Brave-Browser/User Data/*/Bookmarks",
+)
+_bookmarks: tuple[tuple, dict[str, str]] = ((), {})
+
+
+def _app_data_dirs() -> list[str]:
+    """Windows' LocalAppData folders this brain can read: its own on Windows,
+    the PC's users' through /mnt/<drive> under WSL. SKYAGENT_LOCALAPPDATA
+    overrides."""
+    if env := os.environ.get("SKYAGENT_LOCALAPPDATA") or os.environ.get("LOCALAPPDATA"):
+        return [env]
+    return [p for p in glob.glob("/mnt/*/Users/*/AppData/Local") if not re.search(r"/Users/(Default|Public|All Users)", p)]
+
+
+def user_sites() -> dict[str, str]:
+    """This PC's own browser bookmarks: lower-case name -> URL, so "open
+    <bookmark> on edge" works for the sites this user really uses. Read again
+    only when a bookmarks file changes."""
+    global _bookmarks
+    files = sorted({f for d in _app_data_dirs() for g in _BOOKMARK_GLOBS for f in glob.glob(os.path.join(d, g))})
+    try:
+        stamp = tuple((f, os.path.getmtime(f)) for f in files)
+    except OSError:
+        return _bookmarks[1]
+    if stamp == _bookmarks[0]:
+        return _bookmarks[1]
+    found: dict[str, str] = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            url = node.get("url")
+            if node.get("type") == "url" and isinstance(url, str) and url.startswith(("https://", "http://")):
+                name = " ".join(str(node.get("name") or "").lower().split())
+                name = re.sub(r"^\(\d+\)\s*", "", name)  # "(5) YouTube": an unread count
+                if 0 < len(name) <= 40:
+                    found.setdefault(name, url)
+            for child in node.get("children") or ():
+                walk(child)
+            for root in (node.get("roots") or {}).values():
+                walk(root)
+
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                walk(json.load(fh))
+        except (OSError, ValueError):
+            continue
+    _bookmarks = (stamp, found)
+    return found
+
+
 def _windows_open(request: str) -> Intent | None:
     """A folder on a drive, a well-known site in a named browser, or a search
     on such a site: one `open` line, nothing for a model to decide."""
@@ -255,7 +312,7 @@ def _windows_open(request: str) -> Intent | None:
         if is_folder_path(path):
             return Intent("open", text=path)
     url = browser = None
-    if (m := _OPEN_SITE.match(s)) and (url := _SITES.get(m["site"].lower())):
+    if (m := _OPEN_SITE.match(s)) and (url := user_sites().get(" ".join(m["site"].lower().split())) or _SITES.get(m["site"].lower())):
         browser = m["browser"]
     elif (m := _SEARCH_SITE.match(s)) and not _TASKY.search(m["q"]) and len(m["q"]) <= 120:
         url, browser = _SEARCHES[m["site"].lower()] + quote_url(m["q"].strip("\"'")), m["browser"]

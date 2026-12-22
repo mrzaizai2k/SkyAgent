@@ -61,6 +61,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
+from .hedge import delay_s as hedge_delay_s, hedged
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
@@ -98,6 +99,11 @@ ADOPT_NEVER = frozenset(
         "com.apple.localauthentication.uiagent",
     }
 )
+# How these start, so an early plan knows it was already told the same.
+PLAN_CHANGED = "The screen is not what your plan expected"
+OWN_INTERRUPTS = ("plan changed", "target missed", "command rejected", "handed to the stronger model")
+AT_REST_S = 0.35  # a picture unchanged this long is at rest
+OPENING_S = 0.8  # a menu or window may take this long to finish opening after a click
 RETARGET_POLL_S = 0.05
 # Turns in a row whose every line was refused before a run stops as stuck
 # (public #1226): a refused line never reaches the client, so the screen
@@ -501,6 +507,8 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._own_interrupt = False  # the last interrupt was a changed plan or a refused line
+        self._nothing_sent = False  # the last acting line was refused before anything was posted
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
@@ -582,8 +590,27 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        # Our own reasons already told the planner what happened. Anyone
+        # else's, also one that came first, stays the user's.
+        own = reason in OWN_INTERRUPTS
+        self._own_interrupt = own and (self._own_interrupt or not self.interrupted.is_set())
         self.interrupted.set()
         self._log("interrupt", reason=reason)
+
+    def add_message(self, text: str) -> None:
+        """The user typed more while the task runs: the steps planned so far
+        are cancelled, and the next plan starts from the current screen with
+        the message, which wins where it differs from the task."""
+        text = " ".join(text.split())[:500]
+        if not text:
+            return
+        self.task = f"{self.task}\n(The user added while you worked: {text})"
+        self.feedback.append(
+            f"The user added while you worked: {text!r}. It wins over the original task where they differ. "
+            "Look at the current screen and continue from there."
+        )
+        self._message_interrupt = True
+        self.interrupt("message")
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -1498,6 +1525,8 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
+            self._nothing_sent = res.error == "stale_target"
+        if cmd.verb in MUTATING and not self._nothing_sent:
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
@@ -1788,22 +1817,65 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
-    async def _turn(self, turn: int) -> tuple[int, bool]:
-        """Run one planner turn. Returns (#commands, stopped_early)."""
-        frames = self.ring.latest(self.cfg.frames_per_turn)
-        frame = frames[-1]
-        self.draw_budget.new_turn()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
+    async def _request(self, turn: int, frame: Frame, table, feedback: list[str], hints: list[str]) -> tuple[list[Message], str]:
+        """What the planner is sent for this picture, and the part of it for the log."""
+        cursor_px = self._cursor_px(frame)
+        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        parts = dict(
+            task=self.task,
+            frame=frame,
+            turn=turn,
+            max_turns=self.cfg.max_turns,
+            held=self.executor.held.describe(),
+            confirmed=self.confirmed,
+            feedback=feedback,
+            tasks_summary=self.tasks.summary(),
+            notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
+            transcript=self.transcript,
+            cursor_px=cursor_px,
+            hints=hints,
+            dry_run=self.cfg.dry_run,
+            space=self.space,
+            elements=table.lines(self.space) if table else None,
+            elements_truncated=bool(table and (table.truncated or len(table) > PROMPT_ELEMENTS)),
+            guide=self.cfg.guide,
+            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+        )
+        context = build_context(**parts)
+        # Private hints (the user's memory) and per-app notes reach the model but never the run log.
+        logged = build_context(
+            **{**parts, "hints": [h for h in hints if h not in self.private_hints], "app_notes": None}
+        )
+        prompt = system_prompt(
+            self.space,
+            pointer=self.pointer is not None and not self.cfg.guide,
+            elements=bool(table),
+            guide=self.cfg.guide,
+            platform=self.cfg.platform,
+            language=self.cfg.language,
+            app_client=self.cfg.app_client,
+            draw=self.cfg.draw,
+            draw_visible=self.cfg.draw_visible,
+        )
+        return [Message("system", prompt), Message("user", context)], logged
+
+    async def _table_for(self, frame: Frame, turn: int):
+        """The element table read for this frame (the client sends it just
+        after the frame); none when the client sends no tables or its newest
+        one is for another frame size."""
         front = frame.meta.get("foreground")
         since = front[0] if front else None
         # A big app needs up to a second to name its buttons, and a plan made
         # without them costs far more. The first plan mostly opens something.
         wait = 1.2 if since is not None and turn > 1 else None
-        self.table = (
-            await self.elements.wait_for(frame.seq, frame.width, frame.height, wait, since) if self.elements else None
-        )
+        return await self.elements.wait_for(frame.seq, frame.width, frame.height, wait, since) if self.elements else None
+
+    async def _turn(self, turn: int) -> tuple[int, bool]:
+        """Run one planner turn. Returns (#commands, stopped_early)."""
+        frames = self.ring.latest(self.cfg.frames_per_turn)
+        frame = frames[-1]
+        self.draw_budget.new_turn()
+        self.table = await self._table_for(frame, turn)
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1829,48 +1901,10 @@ class Brain:
                 f"Use image {len(frames)} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
-        cursor_px = self._cursor_px(frame)
-        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
-        parts = dict(
-            task=self.task,
-            frame=frame,
-            turn=turn,
-            max_turns=self.cfg.max_turns,
-            held=self.executor.held.describe(),
-            confirmed=self.confirmed,
-            feedback=self.feedback,
-            tasks_summary=self.tasks.summary(),
-            notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
-            transcript=self.transcript,
-            cursor_px=cursor_px,
-            hints=self.hints,
-            dry_run=self.cfg.dry_run,
-            space=self.space,
-            elements=table.lines(self.space) if table else None,
-            elements_truncated=bool(table and (table.truncated or len(table) > PROMPT_ELEMENTS)),
-            guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
-        )
-        context = build_context(**parts)
-        # Private hints (the user's memory) and per-app notes reach the model but never the run log.
-        logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
-        )
+        messages, logged = await self._request(turn, frame, table, self.feedback, self.hints)
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(
-            self.space,
-            pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
-            guide=self.cfg.guide,
-            platform=self.cfg.platform,
-            language=self.cfg.language,
-            app_client=self.cfg.app_client,
-            draw=self.cfg.draw,
-            draw_visible=self.cfg.draw_visible,
-        )
-        messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
@@ -1914,7 +1948,10 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        planner = self.provider
+        stream = hedged(
+            lambda: planner.stream(messages, images=images, max_tokens=self.cfg.max_tokens), hedge_delay_s()
+        )
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1930,7 +1967,7 @@ class Brain:
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
             nonlocal n_cmds, done_queued, rejected
-            pt = getattr(self.provider, "timing", None)
+            pt = getattr(planner, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
                 if done_queued:
@@ -2010,7 +2047,7 @@ class Brain:
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                elif getattr(getattr(planner, "timing", None), "truncated", False) and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
                     # command the model never meant. The finished lines ran.
@@ -2050,7 +2087,7 @@ class Brain:
                     await aclose()
                 except Exception:
                     pass
-        pt = getattr(self.provider, "timing", None)
+        pt = getattr(planner, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
@@ -2233,10 +2270,23 @@ class Brain:
         acknowledgement; when the client says when it posted the input and
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
+        if self._nothing_sent and self._last_mutating_cmd is None:
+            # Nothing was posted, so there is no reaction to wait for: only
+            # let a screen that is still moving come to rest.
+            await self._at_rest(self.clock.now() + self.cfg.app_response_timeout_s)
+            return False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            # The time an app gets to react counts from the action, not from
+            # now: a check after it may have waited for seconds already.
+            left = max(0.0, self._last_dispatch_t + self.cfg.app_response_timeout_s - self.clock.now())
             changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+                self._last_dispatch_t, left, client_t=self._last_dispatch_client_t
             )
+            if changed is not None:
+                # A menu that is still sliding open shows its items where they
+                # will not be. Counted from the action, so a check that took
+                # longer than this has waited enough.
+                await self._at_rest(self._last_dispatch_t + OPENING_S)
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
@@ -2255,6 +2305,14 @@ class Brain:
                     )
             self._last_mutating_cmd = None
         return no_change
+
+    async def _at_rest(self, end: float) -> None:
+        """Until the picture has stopped changing, at most until `end`."""
+        while self.clock.now() < end and not self.killswitch.stopped:
+            moved = max((f.t for f in self.ring.frames() if f.changed), default=None)
+            if moved is None or self.clock.now() - moved >= AT_REST_S:
+                return
+            await asyncio.sleep(0.03)
 
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
@@ -2455,11 +2513,18 @@ class Brain:
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if getattr(self, "_message_interrupt", False):
+                    # A message typed in the bar: no takeover to wait out.
+                    self._message_interrupt = False
+                    self.interrupted.clear()
+                elif self._own_interrupt and not (self.user_idle and self.user_idle() < 1.5):
+                    self.interrupted.clear()
+                else:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")

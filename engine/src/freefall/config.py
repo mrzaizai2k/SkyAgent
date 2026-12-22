@@ -241,7 +241,7 @@ class Config:
     # FREEFALL_DEXTER_URL set these from the environment.
     pointer: str = ""  # "" | "dexter" | "dexter:ws://host:port/ws"
     dexter_url: str = ""
-    pointer_max_seconds: float = 20.0
+    pointer_max_seconds: float = 8.0  # the slowest click so far took 6.7 s
     # When the screen does not show the effect, Dexter presses again. Cap it.
     pointer_max_presses: int = 2
     # "x0,y0,x1,y1" in frame pixels (with a target app the frame is the app

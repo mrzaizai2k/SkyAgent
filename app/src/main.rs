@@ -21,7 +21,8 @@ use services::Services;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IDCANCEL, IsIconic,
-    IsWindowVisible, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -253,10 +254,26 @@ fn session(hwnd: isize, task: &str, token: String, notify: impl Fn(String) -> R<
     }));
     c.set_confirmer(Box::new(move |summary| allow_step(hwnd, summary)));
     c.set_opener(Box::new(win::open::open));
-    run_task(c, task, notify)
+    run_task(c, task, notify, || keep_on_top(hwnd))
 }
 
-fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R<()>) -> R<()> {
+/// The bar stays in sight during a task, above apps the task opened, without
+/// taking the keyboard: Stop and the message box are always there.
+fn keep_on_top(hwnd: isize) {
+    unsafe {
+        if IsWindowVisible(hwnd as _) == 0 {
+            ShowWindow(hwnd as _, SW_SHOWNOACTIVATE);
+        }
+        SetWindowPos(hwnd as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+fn run_task(
+    mut c: Client<WsTransport>,
+    task: &str,
+    notify: impl Fn(String) -> R<()>,
+    on_top: impl Fn(),
+) -> R<()> {
     let created = c.start(D::from_secs(5))?;
     // The screen goes only to the brain picked in the tray menu.
     let picked = if services::claude_picked() { "Anthropic" } else { "OpenAI" };
@@ -277,10 +294,19 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
     let mut count = 0;
     let mut names = std::collections::HashMap::new();
     let mut why = String::new();
+    let mut last_top = Instant::now();
+    on_top();
     loop {
         c.poll_user()?;
         if c.stopped() {
             return Err("Stopped".into());
+        }
+        if last_top.elapsed() >= D::from_millis(700) {
+            on_top();
+            last_top = Instant::now();
+        }
+        for text in std::mem::take(&mut *ADDED.lock().map_err(|e| e.to_string())?) {
+            c.add_text(&text)?;
         }
         if start.elapsed() > TASK_LIMIT {
             return Err("Timed out".into());
@@ -337,6 +363,24 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
 #[tauri::command]
 fn stop() {
     STOP.store(true, SeqCst)
+}
+
+/// Words typed in the bar while a task runs; the task loop sends them on.
+static ADDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[tauri::command]
+fn add(window: tauri::WebviewWindow, text: String) -> R<()> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 500 || text.chars().any(char::is_control) {
+        return Err("Enter a single message".into());
+    }
+    if !BUSY.load(SeqCst) {
+        return Err("Nothing is running".into());
+    }
+    ADDED.lock().map_err(|e| e.to_string())?.push(text.to_string());
+    // Give the keyboard back to the app the task works in.
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    yield_focus(hwnd)
 }
 #[tauri::command]
 fn readiness(services: tauri::State<'_, Services>) -> R<()> {
@@ -404,6 +448,9 @@ async fn run(
         return Err("Busy".into());
     }
     STOP.store(false, SeqCst);
+    if let Ok(mut added) = ADDED.lock() {
+        added.clear();
+    }
     let result = async {
         let token = services.token()?;
         if !tauri::async_runtime::spawn_blocking(move || full_control(hwnd))
@@ -506,7 +553,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            run, stop, readiness, expand, hide, drag
+            run, stop, add, readiness, expand, hide, drag
         ])
         // Closing hides the bar and keeps it warm; Quit is in the tray menu.
         .on_window_event(|window, event| {
@@ -554,10 +601,15 @@ mod tests {
             let ws = WsTransport::connect(BRAIN_URL, D::from_secs(4)).unwrap();
             let (backends, handles) = freefall_client_core::fakes::backends(None);
             let task = std::env::var("SKYAGENT_TASK").unwrap_or("open Settings".into());
-            run_task(Client::new(cfg, ws, backends), &task, |step| {
-                println!("{step}");
-                Ok(())
-            })
+            run_task(
+                Client::new(cfg, ws, backends),
+                &task,
+                |step| {
+                    println!("{step}");
+                    Ok(())
+                },
+                || {},
+            )
             .unwrap();
             assert!(handles.posted.borrow().is_empty());
             println!("dry-run {run}: {:.3} s", start.elapsed().as_secs_f64());

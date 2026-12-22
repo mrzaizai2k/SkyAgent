@@ -11,7 +11,7 @@ $root = if ($config.wsl_root) { [string]$config.wsl_root } else {
     & wsl.exe @wslArgs --exec printenv HOME
     if ($LASTEXITCODE -ne 0) { throw 'WSL could not resolve HOME' }
 }
-if (!$config.wsl_root) { $root = "$root/code_bao/SkyAgent" }
+if (!$config.wsl_root) { $root = "$root/.skyagent" }
 $script = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'install-brain.sh')).Replace("`r", '')
 & wsl.exe @wslArgs --exec bash -c $script install-brain $root $source
 if ($LASTEXITCODE -ne 0) { throw 'Engine installation failed' }

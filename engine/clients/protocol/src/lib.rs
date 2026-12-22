@@ -329,6 +329,22 @@ pub struct AxResult {
     pub elements: Vec<AxElement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// Only when the query named an app, and only about that app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<AppState>,
+}
+
+/// What the OS says about one app the brain asked for by name.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppState {
+    /// It was there earlier in this task; without that, "gone" means nothing.
+    pub known: bool,
+    /// One of its processes runs, with or without a window. None: cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+    /// Its open windows, minimized ones too.
+    pub windows: u32,
 }
 
 // ------------------------------------------------------------------ brain -> client

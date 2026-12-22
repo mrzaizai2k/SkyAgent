@@ -400,6 +400,9 @@ def parse_line(
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
+    if verb == "tap" and (numbered := re.match(r"[\"']?(#\d+)[\"']?$", rest)):
+        # `tap "#8"` means element 8 of the list, never the text "#8".
+        return _element_line("press", "press", m.group(1), numbered[1], raw, index, elements)
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
@@ -425,8 +428,10 @@ def parse_line(
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
-        within = None
-        if verb == "expect" and (m := re.match(r'^(".*")\s+(\d{1,3})\s*s?$', rest)):
+        within = gone = None
+        if verb == "expect" and (m := re.match(r'^(".*")\s+(closed|quit)$', rest, re.I)):
+            rest, gone = m[1], m[2].lower()
+        elif verb == "expect" and (m := re.match(r'^(".*")\s+(\d{1,3})\s*s?$', rest)):
             rest, within = m[1], min(int(m[2]), MAX_EXPECT_S)
         if _unterminated_quote(rest):
             return bad("unterminated quoted string")
@@ -444,7 +449,7 @@ def parse_line(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
-        return Command(verb, {"text": text} | ({"s": within} if within else {}), raw, index)
+        return Command(verb, {"text": text} | ({"s": within} if within else {}) | ({"gone": gone} if gone else {}), raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 

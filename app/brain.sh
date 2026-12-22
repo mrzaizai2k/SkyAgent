@@ -1,5 +1,5 @@
 set -eu
-if [ "$1" = "~" ]; then cd "$HOME/code_bao/SkyAgent"; else cd "$1"; fi
+if [ "$1" = "~" ]; then cd "$HOME/.skyagent"; else cd "$1"; fi
 shift
 case "$1" in
 brain)
@@ -19,12 +19,15 @@ brain)
     # The ChatGPT brain; "planner": "claude" in config.json picks the Claude one.
     export SKYAGENT_CLAUDE=claude-code:sonnet SKYAGENT_CLAUDE_STRONG=claude-code:opus
     export SKYAGENT_CHATGPT_TIER=priority
-    export SKYAGENT_STRONG=chatgpt:gpt-6.2-sol SKYAGENT_LOGS="$PWD/logs"
+    # Planner models: set SKYAGENT_CHATGPT / SKYAGENT_STRONG to change them.
+    export SKYAGENT_CHATGPT="${SKYAGENT_CHATGPT:-chatgpt:gpt-6.3-astra}"
+    export SKYAGENT_STRONG="${SKYAGENT_STRONG:-chatgpt:gpt-6.3-astra}" SKYAGENT_LOGS="$PWD/logs"
+    export SKYAGENT_LEARNER="${SKYAGENT_LEARNER:-chatgpt:gpt-6-luna}"
     export FREEFALL_MAX_SECONDS=600 FREEFALL_MAX_TURNS=40
     export TMPDIR="$PWD/brain-venv/tmp" PYTHONDONTWRITEBYTECODE=1
     export FREEFALL_DATA_DIR="$PWD/brain-venv/data" SKYAGENT_CONTROL_DIR="$PWD/brain-venv/control"
     mkdir -p "$TMPDIR"
-    set -- brain-venv/bin/freefall serve --host 127.0.0.1 --port 8765 --provider chatgpt:gpt-6.1-terra --pointer dexter:ws://127.0.0.1:8766/ws
+    set -- brain-venv/bin/freefall serve --host 127.0.0.1 --port 8765 --provider "$SKYAGENT_CHATGPT" --pointer dexter:ws://127.0.0.1:8766/ws
     log=brain.log
     ;;
 dexter)

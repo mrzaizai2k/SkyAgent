@@ -79,7 +79,7 @@ class TaskLog:
             text = f["text"]
             if "seen in the picture" in text or "CANCELLED: expected" in text or (text.startswith("safety:")):
                 self._checks[0] += 1
-            elif "seen in the window" in text or "-> safe:" in text:
+            elif "seen in the window" in text or "says Windows" in text or "-> safe:" in text:
                 self._checks[1] += 1
             self.line(f"CHECK  {text}")
         elif type_ == "task_start":
