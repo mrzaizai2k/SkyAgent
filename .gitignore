@@ -2,6 +2,9 @@
 .tmp/
 build/
 vendor-src/
+**/target/
 *.log
 __pycache__/
-gen/
+**/gen/
+.venv/
+docs/dev/
