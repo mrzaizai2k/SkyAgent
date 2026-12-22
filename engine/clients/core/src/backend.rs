@@ -17,6 +17,8 @@ pub struct Frame {
 }
 
 pub trait Capture {
+    /// Opt in to empty JPEGs for exact full-screen repeats on this connection.
+    fn enable_repeats(&mut self) {}
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
     /// coordinates (X11) or cannot change (portal snapshots). The session
@@ -48,7 +50,12 @@ pub struct Foreground {
     pub bounds: [f64; 4],
 }
 
+pub type TreeReply = std::sync::mpsc::Receiver<Result<Vec<AxNode>, String>>;
+
 pub trait Accessibility {
+    fn request_tree(&mut self, _front: Foreground, _mapping: crate::plan::Mapping) -> Option<TreeReply> {
+        None
+    }
     fn foreground(&self) -> Option<Foreground> {
         None
     }

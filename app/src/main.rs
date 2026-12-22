@@ -262,12 +262,12 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
     if c.stopped() {
         return Err("Stopped".into());
     }
+    c.enable_task_capture();
     if !c.capture_once()? {
         return Err("No frame".into());
     }
     c.send_text(task)?;
     let start = Instant::now();
-    let mut frame = start;
     let mut last = c.now();
     let mut count = 0;
     let mut names = std::collections::HashMap::new();
@@ -323,12 +323,7 @@ fn run_task(mut c: Client<WsTransport>, task: &str, notify: impl Fn(String) -> R
             Some(BrainEvent::Error(e)) => return Err(e.message),
             _ => {}
         }
-        if frame.elapsed() >= D::from_secs(1) {
-            if !c.capture_once()? {
-                return Err("Capture lost".into());
-            }
-            frame = Instant::now();
-        }
+        c.tick_capture()?;
     }
 }
 #[tauri::command]

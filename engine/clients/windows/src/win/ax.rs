@@ -159,6 +159,30 @@ pub struct WinAx {
 }
 
 impl WinAx {
+    fn begin_read(
+        &mut self,
+        front: Foreground,
+        mapping: Mapping,
+    ) -> Result<(SyncSender<ActionRequest>, freefall_client_core::backend::TreeReply), String> {
+        let worker = self.worker.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || reader(rx));
+            tx
+        });
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (tx, action) = mpsc::sync_channel(1);
+        worker
+            .try_send(ReadRequest {
+                deadline: Instant::now() + Duration::from_millis(300),
+                front,
+                mapping,
+                reply,
+                action,
+            })
+            .map_err(|_| "stale_target")?;
+        Ok((tx, rx))
+    }
+
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
@@ -312,24 +336,18 @@ impl Accessibility for WinAx {
             GetAncestor(hit, GA_ROOT).0 as isize == f.window && foreground() == Some(f)
         }
     }
+    fn request_tree(
+        &mut self,
+        front: Foreground,
+        mapping: Mapping,
+    ) -> Option<freefall_client_core::backend::TreeReply> {
+        // Drop the action channel: a speculative read can never act.
+        self.begin_read(front, mapping).ok().map(|(_, rx)| rx)
+    }
+
     fn front_tree(&mut self, front: Foreground, mapping: Mapping, acting: bool) -> Result<Vec<AxNode>, String> {
         self.pending = None;
-        let worker = self.worker.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel(1);
-            std::thread::spawn(move || reader(rx));
-            tx
-        });
-        let (reply, rx) = mpsc::sync_channel(1);
-        let (tx, action) = mpsc::sync_channel(1);
-        worker
-            .try_send(ReadRequest {
-                deadline: Instant::now() + Duration::from_millis(300),
-                front,
-                mapping,
-                reply,
-                action,
-            })
-            .map_err(|_| "stale_target")?;
+        let (tx, rx) = self.begin_read(front, mapping)?;
         let tree = rx
             .recv_timeout(Duration::from_millis(300))
             .map_err(|_| "stale_target")??;

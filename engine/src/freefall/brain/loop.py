@@ -1556,7 +1556,7 @@ class Brain:
                 if not frame.meta.get("foreground") or f.meta.get("foreground") != frame.meta["foreground"]:
                     return False
                 if self.elements is not None:
-                    self.table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.35)
+                    self.table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.03)
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
@@ -1586,13 +1586,20 @@ class Brain:
 
         instruction = cmd.args["text"]
         self.print(f"point: {instruction!r} -> {self.pointer.name}")
-        result = await self.pointer.point(
-            instruction,
-            frames=self.ring,
-            dispatch=dispatch,
-            should_stop=lambda: self.killswitch.stopped or self.interrupted.is_set(),
-            stop_after_press=self.cfg.dry_run,
-        )
+        activity = getattr(self.pointer, "activity", None)
+        if activity:
+            await activity("pointer.start")
+        try:
+            result = await self.pointer.point(
+                instruction,
+                frames=self.ring,
+                dispatch=dispatch,
+                should_stop=lambda: self.killswitch.stopped or self.interrupted.is_set(),
+                stop_after_press=self.cfg.dry_run,
+            )
+        finally:
+            if activity:
+                await activity("pointer.end")
         timing.dispatched_t = self.clock.now()
         if guarded and result.status == "done" and not clicked:
             result.status, result.detail = "miss", "no click acknowledged"

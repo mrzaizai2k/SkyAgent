@@ -248,6 +248,9 @@ fn monitors() -> Vec<Monitor> {
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
+    size: (u32, u32),
+    repeats: bool,
+    previous: Option<Bgra>,
     monitors: Vec<Monitor>,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
@@ -274,6 +277,9 @@ impl WinCapture {
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
+            size: (0, 0),
+            repeats: false,
+            previous: None,
             monitors,
             streams: HashMap::new(),
             target,
@@ -351,6 +357,11 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 impl Capture for WinCapture {
+    fn enable_repeats(&mut self) {
+        self.previous = None;
+        self.repeats = true;
+    }
+
     fn refresh(&mut self) {
         self.refresh_layout();
     }
@@ -391,6 +402,21 @@ impl Capture for WinCapture {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            if self.repeats {
+                if self.previous.as_ref() == Some(&img) {
+                    let (width, height) = self.size;
+                    return Ok(Frame {
+                        jpeg: vec![],
+                        width,
+                        height,
+                        owner: None,
+                    });
+                }
+                let encoded = self.encode(img.clone(), None)?;
+                self.previous = Some(img);
+                self.size = (encoded.width, encoded.height);
+                return Ok(encoded);
+            }
             return self.encode(img, None);
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -444,4 +470,39 @@ impl Capture for WinCapture {
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
     }
+}
+
+#[test]
+#[ignore = "live monitor timing only, no files or input"]
+fn measure_capture() -> Result<(), String> {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    super::init()?;
+    let mut cap = WinCapture::new(None)?;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut reader, _) = listener.accept().unwrap();
+    let drain = std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+    let region = cap.display_bounds(1).unwrap();
+    for _ in 0..11 {
+        std::thread::sleep(Duration::from_millis(150));
+        let start = Instant::now();
+        let (img, rect) = cap.monitor_stream(1)?;
+        let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], region)?;
+        let grabbed = Instant::now();
+        let encoded = cap.encode(img, None)?;
+        // Only dummy bytes of matching length leave this process.
+        let dummy = vec![0; encoded.jpeg.len() + 13];
+        let sending = Instant::now();
+        socket.write_all(&dummy).unwrap();
+        eprintln!(
+            "grab {:?} jpeg {:?} send {:?}",
+            grabbed - start,
+            sending - grabbed,
+            sending.elapsed()
+        );
+    }
+    drop(socket);
+    drain.join().unwrap().unwrap();
+    Ok(())
 }
