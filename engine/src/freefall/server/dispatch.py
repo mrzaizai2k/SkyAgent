@@ -368,6 +368,8 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=s.mode,
         )
+        if cmd.args.get("foreground_only"):
+            item["foreground_only"] = True
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb == "copy":
@@ -576,12 +578,27 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    async def _retry_miss(self, frame):
+        self._done_summary = None
+        self._refused_turn = True
+        self.interrupt("target missed")
+        if self._recoveries >= MAX_RECOVERIES:
+            self.killswitch.trigger("target missed after two retries")
+            return
+        self._recoveries += 1
+        self.feedback.append("Target missed or changed. Check the fresh frame and retry this step.")
+        if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+            self.killswitch.trigger("no fresh frame")
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
             # Guide mode refuses acting lines before they get a command id.
-            return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
+            await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
+            if cmd.verb == "point" and timing.extra.get("miss") and not self._stopping() and not self._refused_turn:
+                await self._retry_miss(frame)
+            return
         s = self.executor.s
         if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
             self._not_run(cmd)
@@ -631,11 +648,13 @@ class SessionBrain(Brain):
             # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
         if error or timing.extra.get("verdict") == "deny":
+            if error in ("stale_target", "miss") and s.mode == "drive" and timing.extra.get("verdict") != "deny":
+                return await self._retry_miss(frame)
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if error == "stale_target" and timing.extra.get("verdict") != "deny":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif redirect := getattr(self.gate, "redirect", ""):

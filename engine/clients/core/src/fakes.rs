@@ -77,14 +77,22 @@ impl Capture for FakeCapture {
 
 #[derive(Default)]
 pub struct FakeAccessibility {
+    pub front: Rc<RefCell<Option<crate::backend::Foreground>>>,
+    pub timeout: Rc<RefCell<bool>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn foreground(&self) -> Option<crate::backend::Foreground> {
+        *self.front.borrow()
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
+        if *self.timeout.borrow() {
+            return Err("timeout".into());
+        }
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -176,6 +184,8 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub front: Rc<RefCell<Option<crate::backend::Foreground>>>,
+    pub timeout: Rc<RefCell<bool>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
@@ -204,6 +214,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        front: ax.front.clone(),
+        timeout: ax.timeout.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),

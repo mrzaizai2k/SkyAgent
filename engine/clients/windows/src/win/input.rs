@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Foreground, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -22,9 +22,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -87,13 +86,15 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
-fn our_window(h: HWND) -> bool {
+pub(super) fn our_window(h: HWND) -> bool {
     if h.0.is_null() {
         return false;
     }
     // WebView2 can host the child HWND in a different process.
     let ancestors = unsafe { [h, GetAncestor(h, GA_ROOT), GetAncestor(h, GA_ROOTOWNER)] };
-    ancestors.into_iter().any(|w| !w.0.is_null() && probe::pid_of(w) == std::process::id())
+    ancestors
+        .into_iter()
+        .any(|w| !w.0.is_null() && probe::pid_of(w) == std::process::id())
 }
 
 /// Our bar floats over other windows: move it to the other end of the screen
@@ -133,8 +134,7 @@ fn pointer_blocked(point: POINT) -> bool {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        our_window(hit)
-            || (GetGUIThreadInfo(thread, &mut gui).is_ok() && our_window(gui.hwndCapture))
+        our_window(hit) || (GetGUIThreadInfo(thread, &mut gui).is_ok() && our_window(gui.hwndCapture))
     }
 }
 
@@ -180,10 +180,20 @@ mod tests {
             data: 0,
             flags: keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE,
         };
-        let down = Record::Mouse { dx: 0, dy: 0, data: 0, flags: 2 };
+        let down = Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags: 2,
+        };
         let cursor = Some(POINT { x: 45, y: 5 });
         assert!(batch_hits(&[down.clone()], screen, cursor, protected));
-        assert!(batch_hits(&[movement(-10.0), down.clone(), movement(40.0)], screen, cursor, protected));
+        assert!(batch_hits(
+            &[movement(-10.0), down.clone(), movement(40.0)],
+            screen,
+            cursor,
+            protected
+        ));
         assert!(!batch_hits(&[movement(39.0), down], screen, cursor, protected));
     }
 }
@@ -321,7 +331,12 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 }
 
 impl WinInput {
-    fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+    fn drive(
+        &mut self,
+        events: &[PlannedEvent],
+        target: Option<TargetBinding>,
+        expected: Option<Foreground>,
+    ) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -373,6 +388,8 @@ impl WinInput {
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         let mut blocked = false;
+        let mut stale = false;
+        let mut sent = false;
         let driven = keys::drive(
             events,
             screen,
@@ -380,10 +397,21 @@ impl WinInput {
             &mut self.held,
             &mut |records, cleanup| {
                 // Releasing already-held inputs must still work after refusal or takeover.
+                if !cleanup && let Some(f) = expected {
+                    let covered =
+                        |point| unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT).0 as isize != f.window };
+                    let mut pt = POINT::default();
+                    let cursor = unsafe { GetCursorPos(&mut pt) }.is_ok().then_some(pt);
+                    if super::ax::foreground() != Some(f) || batch_hits(records, screen, cursor, covered) {
+                        stale = true;
+                        return 0;
+                    }
+                }
                 if !cleanup && batch_hits_our_window(records, screen) {
                     blocked = true;
                     return 0;
                 }
+                sent |= !cleanup;
                 send(records)
             },
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -393,6 +421,15 @@ impl WinInput {
             },
         );
         self.held_layout.after_batch(&self.held, layout);
+        if stale {
+            // Partial input cannot safely be replayed.
+            return Err(if sent {
+                "input: foreground changed during input"
+            } else {
+                "stale_target"
+            }
+            .into());
+        }
         if blocked {
             return Err("input: SkyAgent window is protected".into());
         }
@@ -402,6 +439,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn post_foreground(&mut self, events: &[PlannedEvent], front: Foreground) -> Result<&'static str, String> {
+        self.drive(events, None, Some(front))
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }
@@ -414,7 +455,7 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
-            Mode::Drive => self.drive(events, target),
+            Mode::Drive => self.drive(events, target, None),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }

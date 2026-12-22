@@ -13,7 +13,7 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, Foreground};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -30,6 +30,84 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::BSTR;
 
 use super::probe;
+use freefall_client_core::plan::Mapping;
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect, WindowFromPoint,
+};
+
+pub(super) fn foreground() -> Option<Foreground> {
+    // SAFETY: read-only HWND queries. Resolve the hosted Store process as well.
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.0.is_null() || super::input::our_window(h) {
+            return None;
+        }
+        let (pid, root) = probe::owner_of(h);
+        if pid == std::process::id() || root == 0 {
+            return None;
+        }
+        let owner = TargetBinding {
+            pid,
+            start_time: probe::start_time(pid)?,
+        };
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        Some(Foreground {
+            window: h.0 as isize,
+            root,
+            owner,
+            bounds: [
+                r.left as f64,
+                r.top as f64,
+                (r.right - r.left) as f64,
+                (r.bottom - r.top) as f64,
+            ],
+        })
+    }
+}
+
+type ActionRequest = (AxElement, AxAction, SyncSender<Result<&'static str, String>>);
+struct ReadRequest {
+    deadline: Instant,
+    front: Foreground,
+    mapping: Mapping,
+    reply: SyncSender<Result<Vec<AxNode>, String>>,
+    action: mpsc::Receiver<ActionRequest>,
+}
+
+// One apartment per session. A stalled provider cannot accumulate workers.
+// A timed-out read loses its reply channel and can never perform an action.
+fn reader(jobs: mpsc::Receiver<ReadRequest>) {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: balanced on this thread after all UIA objects have dropped.
+    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        return;
+    }
+    if let Ok(mut ax) = WinAx::new(false) {
+        for job in jobs {
+            if Instant::now() >= job.deadline {
+                continue;
+            }
+            let f = job.front;
+            ax.deadline = Some(job.deadline);
+            ax.bound = Some(f);
+            let result = ax.tree(f.owner, job.mapping.region, job.mapping.frame);
+            if job.reply.send(result).is_ok()
+                && let Ok((el, action, reply)) = job.action.recv_timeout(Duration::from_secs(1))
+            {
+                ax.deadline = Some(Instant::now() + Duration::from_secs(2));
+                let _ = reply.send(ax.act(f.owner, &el, &action));
+            }
+        }
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}
+
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -67,6 +145,10 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
 }
 
 pub struct WinAx {
+    deadline: Option<Instant>,
+    worker: Option<SyncSender<ReadRequest>>,
+    pending: Option<SyncSender<ActionRequest>>,
+    bound: Option<Foreground>,
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
@@ -86,6 +168,9 @@ impl WinAx {
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
             }
+            cache
+                .AddProperty(windows::Win32::UI::Accessibility::UIA_IsOffscreenPropertyId)
+                .map_err(err("offscreen"))?;
             for id in property::DIALOG {
                 // An older system refuses IsDialog: the others still tell a dialog.
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
@@ -95,6 +180,10 @@ impl WinAx {
                 .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
                 .map_err(err("tree filter"))?;
             Ok(WinAx {
+                deadline: None,
+                worker: None,
+                pending: None,
+                bound: None,
                 background,
                 uia,
                 cache,
@@ -108,9 +197,22 @@ impl WinAx {
     fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("stale_target".into());
+            }
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
             let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
-            let r = e.CachedBoundingRectangle().unwrap_or_default();
+            if is_password || under_password {
+                return Ok(UiaElement {
+                    is_password: true,
+                    ..Default::default()
+                });
+            }
+            let r = if e.CachedIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                RECT::default()
+            } else {
+                e.CachedBoundingRectangle().unwrap_or_default()
+            };
             let mut out = UiaElement {
                 handle: self.store.len(),
                 control_type,
@@ -133,7 +235,9 @@ impl WinAx {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password)
+            if self.bound.is_none_or(|f| f.owner.pid == out.process_id)
+                && uia::reads_value(control_type, is_password, under_password)
+                && e.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {
@@ -195,9 +299,52 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    fn foreground(&self) -> Option<Foreground> {
+        foreground()
+    }
+    fn unobstructed(&self, f: Foreground, x: f64, y: f64) -> bool {
+        // SAFETY: read the actual top-level window at the destination.
+        unsafe {
+            let hit = WindowFromPoint(POINT {
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+            });
+            GetAncestor(hit, GA_ROOT).0 as isize == f.window && foreground() == Some(f)
+        }
+    }
+    fn front_tree(&mut self, front: Foreground, mapping: Mapping, acting: bool) -> Result<Vec<AxNode>, String> {
+        self.pending = None;
+        let worker = self.worker.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || reader(rx));
+            tx
+        });
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (tx, action) = mpsc::sync_channel(1);
+        worker
+            .try_send(ReadRequest {
+                deadline: Instant::now() + Duration::from_millis(300),
+                front,
+                mapping,
+                reply,
+                action,
+            })
+            .map_err(|_| "stale_target")?;
+        let tree = rx
+            .recv_timeout(Duration::from_millis(300))
+            .map_err(|_| "stale_target")??;
+        if acting {
+            self.pending = Some(tx);
+        }
+        Ok(tree)
+    }
+
     fn focus_takes_text(&mut self, search: bool) -> bool {
         // SAFETY: current-property reads on the focused element.
         unsafe {
+            if super::input::our_window(GetForegroundWindow()) {
+                return false;
+            }
             let Ok(e) = self.uia.GetFocusedElement() else {
                 return false;
             };
@@ -219,33 +366,48 @@ impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
-        if probe::start_time(target.pid) != Some(target.start_time) {
+        if target.pid == std::process::id() || probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
         // Only the target's own top-level windows: no other process is read.
         // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
-        let windows = probe::windows();
-        let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
-            .into_iter()
-            .rev()
-            .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
-            .collect();
-        let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
-        for hwnd in winlist::ax_windows(&classes) {
-            // A Store app is read from its CoreWindow: the frame around it
-            // belongs to the frame host, and to_ax drops other processes' nodes.
-            let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid {
-                continue; // changed owner between the list and the read
+        if let Some(f) = self.bound {
+            if foreground() != Some(f) {
+                return Err("stale_target".into());
             }
-            // SAFETY: a window of the target, checked just above.
-            let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
-                Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
-            };
+            // SAFETY: the foreground HWND and its hosted root were just checked.
+            let root = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(f.root), &self.cache) }
+                .map_err(err("foreground"))?;
+            if foreground() != Some(f) {
+                return Err("stale_target".into());
+            }
             let mut e = self.read(&root, false, 0)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
+        } else {
+            let windows = probe::windows();
+            let classes: Vec<(isize, String)> = winlist::paint_order(&windows, target)
+                .into_iter()
+                .rev()
+                .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
+                .collect();
+            let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+            for hwnd in winlist::ax_windows(&classes) {
+                // A Store app is read from its CoreWindow: the frame around it
+                // belongs to the frame host, and to_ax drops other processes' nodes.
+                let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
+                if pid != target.pid || super::input::our_window(probe::hwnd(hwnd)) {
+                    continue; // changed owner between the list and the read
+                }
+                // SAFETY: a window of the target, checked just above.
+                let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
+                    Ok(r) => r,
+                    Err(_) => continue, // closed between the list and the read
+                };
+                let mut e = self.read(&root, false, 0)?;
+                map_rects(&mut e, region, frame);
+                self.last.push(e);
+            }
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
@@ -253,10 +415,23 @@ impl Accessibility for WinAx {
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
+        if let Some(tx) = self.pending.take() {
+            let (reply, rx) = mpsc::sync_channel(1);
+            tx.send((element.clone(), action.clone(), reply))
+                .map_err(|_| "stale_target")?;
+            // Never retry an action whose outcome is unknown.
+            return rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "uia: action outcome unknown")?;
+        }
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        // SAFETY: fail closed if this control became a password field.
+        if !unsafe { live.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool()) {
+            return Err("stale_target".into());
+        }
         let mut e = found;
         e.patterns = Self::patterns(&live);
         // The current text, to append to (never read for a password field:
@@ -278,6 +453,9 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if self.bound.is_some_and(|f| foreground() != Some(f)) || self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("stale_target".into());
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

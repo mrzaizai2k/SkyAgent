@@ -327,8 +327,7 @@ class Session:
         self.target_app = None
         # What the client's frames show: "screen" (the whole display, the
         # default) or "app" (Private mode: only target_app's windows, masked
-        # and cropped). The pointer lane needs "app": it never sees the whole
-        # display.
+        # and cropped). Owner Drive supplies a foreground crop per frame.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
         # True when this session presented the owner token of the app that
@@ -481,6 +480,7 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
+        self.elements.exact = self.screen_drive
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -748,6 +748,8 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        if self.screen_drive:
+                            f.meta["foreground"] = d.get("foreground")
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -874,10 +876,8 @@ class Session:
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
-                    raise ValueError("element tables need a client with a target app")
+                if not self.accepts_elements:
+                    raise ValueError("element tables need private capture or authenticated screen Drive")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
@@ -974,15 +974,26 @@ class Session:
         """Frames show only the target app's windows (Private mode)."""
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
+    @property
+    def screen_drive(self):
+        return (
+            self.mode == "drive" and self.capture_mode == "screen" and not self.local
+            and not self.target_app and self.owner and "ax.elements" in self.capabilities
+        )
+
+    @property
+    def accepts_elements(self):
+        return self.private_capture or self.screen_drive
+
     def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app
-        (Private mode). Screen capture and local sessions never get one.
-        """
-        if not self.cfg.pointer or not self.private_capture:
+        if not self.cfg.pointer or not (self.private_capture or self.screen_drive):
             return None
         from ..point import get_pointer
 
-        return get_pointer(self.cfg.pointer, self.cfg)
+        pointer = get_pointer(self.cfg.pointer, self.cfg)
+        if pointer and self.screen_drive:
+            pointer.foreground_only = True
+        return pointer
 
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
@@ -1008,7 +1019,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if self.accepts_elements else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,

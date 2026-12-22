@@ -1542,15 +1542,26 @@ class Brain:
             self._finish_timing(timing)
             return
         sub_index = 0
+        clicked = False
+        guarded = getattr(self.pointer, "foreground_only", False)
 
         async def dispatch(line: str) -> bool:
-            nonlocal sub_index
+            nonlocal sub_index, clicked
             if self.killswitch.stopped or self.interrupted.is_set():
                 return False
             f = self.ring.newest() or frame
+            if guarded:
+                if "foreground" not in f.meta:
+                    await self.ring.wait_for(lambda item: item is f and "foreground" in item.meta, 0.05)
+                if not frame.meta.get("foreground") or f.meta.get("foreground") != frame.meta["foreground"]:
+                    return False
+                if self.elements is not None:
+                    self.table = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.35)
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
+            if guarded:
+                sub.args["foreground_only"] = True
             sub_index += 1
             now = self.clock.now()
             t = ActionTiming(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now, now, now, now)
@@ -1564,9 +1575,13 @@ class Brain:
                     self.killswitch.trigger(f"{line} inside {cmd.raw} failed with an error")
                 raise
             last = self.timings[-1] if self.timings else None
-            ok = last is t and t.extra.get("verdict") != "deny" and not t.extra.get("error")
+            ok = (
+                last is t and t.extra.get("verdict") != "deny" and not t.extra.get("error")
+                and not t.extra.get("skipped") and not t.extra.get("repeat_skipped")
+            )
             if not ok and self.stops_on_refused_line:
                 self.killswitch.trigger(f"{line} inside {cmd.raw} was denied or failed")
+            clicked |= ok and sub.verb in ("click", "double", "drag")
             return ok
 
         instruction = cmd.args["text"]
@@ -1579,6 +1594,10 @@ class Brain:
             stop_after_press=self.cfg.dry_run,
         )
         timing.dispatched_t = self.clock.now()
+        if guarded and result.status == "done" and not clicked:
+            result.status, result.detail = "miss", "no click acknowledged"
+        if guarded and result.status not in ("done", "pressed") and not clicked:
+            timing.extra["miss"] = True
         summary = result.summary()
         self.print(f"  {summary}")
         self.confirmed.append(f"{cmd.raw} ({summary})")

@@ -371,6 +371,9 @@ pub struct ElementRef {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
+    /// A pointer-lane line must stay on the foreground window of frame_seq.
+    #[serde(default)]
+    pub foreground_only: bool,
     pub cmd_id: String,
     pub line: String,
     #[serde(default)]
