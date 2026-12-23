@@ -8,6 +8,7 @@ then nothing is dropped by itself: the planner says which phrase it replaces.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 _FILLER = r"(?:(?:uh+|um+|hm+|er+|oh|ah|okay|ok|so|well|ờ|à|ừ|ơ)[\s,.…]+)*"
@@ -31,8 +32,9 @@ class Phrase:
 
 
 class Phrases:
-    def __init__(self, first: str = ""):
-        self.items = [Phrase(first, "now")]
+    def __init__(self, first: str = "", done: Sequence[str] = ()):
+        """done: what the bar already did while the user was still speaking."""
+        self.items = [*(Phrase(text, "done") for text in done), Phrase(first, "now")]
 
     def add(self, text: str) -> int:
         self.items.append(Phrase(text))

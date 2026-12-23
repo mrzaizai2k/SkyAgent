@@ -257,7 +257,7 @@ fn guard(events: Vec<UserEvent>, kill: &mut KillSwitch, stop: bool) -> Vec<UserE
     Vec::new()
 }
 
-fn session(hwnd: isize, task: &str, token: String, notify: impl Fn(String) -> R<()>) -> R<()> {
+fn session(hwnd: isize, task: &str, done: &[String], token: String, notify: impl Fn(String) -> R<()>) -> R<()> {
     let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
     win::init()?;
     let monitor = win::monitor::Monitor::start()?;
@@ -273,7 +273,7 @@ fn session(hwnd: isize, task: &str, token: String, notify: impl Fn(String) -> R<
     c.set_confirmer(Box::new(move |summary| allow_step(hwnd, summary)));
     c.set_opener(Box::new(win::open::open));
     c.set_closer(Box::new(win::close::close));
-    run_task(c, task, notify, hwnd)
+    run_task(c, task, done, notify, hwnd)
 }
 
 /// The bar stays in sight during a task, above apps the task opened, without
@@ -297,6 +297,7 @@ fn in_list(rows: &str, text: &str) -> bool {
 fn run_task(
     mut c: Client<WsTransport>,
     task: &str,
+    done: &[String],
     notify: impl Fn(String) -> R<()>,
     hwnd: isize,
 ) -> R<()> {
@@ -314,7 +315,7 @@ fn run_task(
     if !c.capture_once()? {
         return Err("No frame".into());
     }
-    c.send_text(task)?;
+    c.send_text_after(task, done)?;
     let start = Instant::now();
     let mut last = c.now();
     let mut count = 0;
@@ -582,16 +583,124 @@ async fn preload(window: tauri::WebviewWindow, text: String) -> R<()> {
     Ok(())
 }
 
+/// Sites by name, the same list the brain has.
+fn sites() -> &'static serde_json::Value {
+    static SITES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    SITES.get_or_init(|| serde_json::from_str(include_str!("../../engine/src/freefall/sites.json")).unwrap_or_default())
+}
+
+/// The names `hear` can search on.
+#[tauri::command]
+fn searchable() -> Vec<String> {
+    sites()["search"].as_object().map(|s| s.keys().cloned().collect()).unwrap_or_default()
+}
+
+fn search_url(site: &str, words: &str) -> Option<String> {
+    let mut url = sites()["search"][site].as_str()?.to_string();
+    for b in words.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(url)
+}
+
+/// Until when the bar takes the keyboard back from windows that open.
+static KEEP: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn keep_keyboard(hwnd: isize, time: D) {
+    let Ok(mut keep) = KEEP.lock() else { return };
+    if keep.replace(Instant::now() + time).is_some() {
+        return; // the thread below is already at it
+    }
+    std::thread::spawn(move || {
+        loop {
+            {
+                let Ok(mut keep) = KEEP.lock() else { return };
+                // A click elsewhere is the user's own choice.
+                if BUSY.load(SeqCst) || button_down() || keep.is_none_or(|end| Instant::now() >= end) {
+                    *keep = None;
+                    unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
+                    return;
+                }
+            }
+            if !in_front() {
+                unsafe { SetForegroundWindow(hwnd as _) };
+                note("the bar took the keyboard back");
+            }
+            std::thread::sleep(D::from_millis(5));
+        }
+    });
+}
+
+/// "open Facebook and then ..." is still being said: Facebook opens behind the
+/// bar. The keyboard stays here, or the rest would be typed into Facebook.
+/// Only opens and searches ever come this way, never a click or a key.
+#[tauri::command]
+async fn hear(window: tauri::WebviewWindow, name: String, search: Option<String>) -> R<()> {
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    if name.is_empty() || name.len() > 80 || search.as_ref().is_some_and(|s| s.is_empty() || s.len() > 300) {
+        return Err("not a name".into());
+    }
+    if BUSY.load(SeqCst) || !in_front() || !data_dir()?.join("full-control").exists() {
+        return Err("not now".into());
+    }
+    let _ = window.run_on_main_thread(|| unsafe {
+        LockSetForegroundWindow(LSFW_LOCK);
+    });
+    keep_keyboard(hwnd, D::from_secs(12));
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let site = name.to_lowercase();
+        if let Some(words) = search {
+            return win::open::open_behind(&search_url(&site, &words).ok_or("open_not_found")?);
+        }
+        match win::open::open_behind(&name) {
+            Err(e) if e == "open_not_found" => match sites()["open"][&site].as_str() {
+                Some(url) => win::open::open_behind(url),
+                None => Err(e),
+            },
+            r => r,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    note(&format!("opened behind: {result:?}"));
+    keep_keyboard(hwnd, D::from_secs(3));
+    result.map(|_| ())
+}
+
+/// A separate copy for trying the bar: no brain, its own log. Tests only.
+fn probing() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SKYAGENT_PROBE").is_some()
+}
+
+/// One line in the probe's log. Never the words that were said.
+#[tauri::command]
+fn note(line: &str) {
+    use std::io::Write;
+    if probing()
+        && let Ok(dir) = data_dir()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("probe.log"))
+    {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let _ = writeln!(f, "{ms} {line}");
+    }
+}
+
 #[tauri::command]
 async fn run(
     window: tauri::WebviewWindow,
     task: String,
+    done: Option<Vec<String>>,
     updates: Channel<String>,
     services: tauri::State<'_, Services>,
 ) -> R<()> {
     if task.trim().is_empty() || task.len() > 500 || task.chars().any(char::is_control) {
         return Err("Enter a single task".into());
     }
+    let done: Vec<String> = done.unwrap_or_default().iter().take(8).map(|t| t.chars().take(200).collect()).collect();
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
     if BUSY.swap(true, SeqCst) {
         return Err("Busy".into());
@@ -614,7 +723,7 @@ async fn run(
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 win::open::focus_an_app();
                 win::open::open_early(&task);
-                session(hwnd, &task, token, |s| {
+                session(hwnd, &task, &done, token, |s| {
                     updates.send(s).map_err(|e| e.to_string())
                 })
             })
@@ -648,9 +757,11 @@ fn main() {
         }))
         .setup(|app| {
             let local = data_dir()?;
-            app.manage(Services::start());
+            if !probing() {
+                app.manage(Services::start());
+            }
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .data_directory(local.join("webview"))
+                .data_directory(local.join(if probing() { "webview-probe" } else { "webview" }))
                 .build()?;
             show(app.handle());
             let claude = services::claude_picked();
@@ -712,7 +823,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            run, preload, typing, leftover, stop, add, readiness, expand, hide, drag
+            run, preload, hear, searchable, note, typing, leftover, stop, add, readiness, expand, hide, drag
         ])
         // Closing hides the bar and keeps it warm; Quit is in the tray menu.
         .on_window_event(|window, event| {
@@ -725,7 +836,9 @@ fn main() {
         .expect("SkyAgent")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Services>().shutdown();
+                if let Some(services) = app.try_state::<Services>() {
+                    services.shutdown();
+                }
             }
         });
 }

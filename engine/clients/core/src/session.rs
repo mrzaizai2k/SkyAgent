@@ -342,10 +342,19 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_text_after(text, &[])
+    }
+
+    /// A new task that goes on from what was `done` while it was being said.
+    pub fn send_text_after(&mut self, text: &str, done: &[String]) -> Result<(), String> {
         if self.screen_drive() {
             self.b.ax.remember_apps(true);
         }
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        let mut data = json!({ "text": text });
+        if !done.is_empty() {
+            data["done"] = json!(done);
+        }
+        self.send(ev::INPUT_TEXT_APPEND, &data)
     }
 
     /// More words for the task that is running (`add`): the brain plans again

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN, SIGDN_NORMALDISPLAY,
+    ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW, BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN, SIGDN_NORMALDISPLAY,
     SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::Foundation::{HWND, RECT};
@@ -17,7 +17,7 @@ use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    BringWindowToTop, GetForegroundWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, GetWindowRect, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow,
 };
@@ -547,6 +547,84 @@ pub fn preload(typed: &str) -> bool {
         Ok(code.0 as isize > 32)
     })
     .unwrap_or(false)
+}
+
+/// Shows a window above the other apps and leaves the keyboard where it is.
+fn raise_behind(h: HWND) {
+    // SAFETY: plain window calls; neither one activates the window.
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// The program that opens web links on this PC ("msedge.exe").
+fn default_browser() -> Option<String> {
+    let mut path = [0u16; 520];
+    let mut len = path.len() as u32;
+    // SAFETY: the buffer and its length belong together.
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE, ASSOCSTR_EXECUTABLE, w!("https"), w!("open"), Some(windows::core::PWSTR(path.as_mut_ptr())), &mut len,
+        )
+    }
+    .ok()
+    .ok()?;
+    let path = String::from_utf16_lossy(&path[..len.saturating_sub(1) as usize]).to_lowercase();
+    path.rsplit('\\').next().map(str::to_string)
+}
+
+/// Opens an app, a web address or a folder while the user is still speaking:
+/// in sight behind the bar, and the keyboard stays with the bar, or the rest
+/// of the sentence would be typed into it. The window, once there is one.
+/// The caller keeps other programs from taking the front (`hear`).
+pub fn open_behind(name: &str) -> Result<Option<isize>, String> {
+    let name = name.to_string();
+    on_shell_thread(move || {
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = None;
+        let (target, web) = if let Some(r) = fixed(&name) {
+            let (kind, target) = r?;
+            (target, kind == "url")
+        } else {
+            let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
+            let (shown, id) = pick(&apps, &name).filter(|(shown, _)| same_app(shown, &name)).ok_or("open_not_found")?;
+            if let Some(h) = running(shown, id) {
+                raise_behind(h);
+                return Ok(Some(h.0 as isize));
+            }
+            app = Some(id.to_string());
+            (format!("shell:AppsFolder\\{id}"), false)
+        };
+        let before: HashSet<isize> = app_windows().map(|w| w.hwnd).collect();
+        *started = Some(Started { id: app.unwrap_or_default(), at: Instant::now(), before: before.clone() });
+        drop(started);
+        // SAFETY: the target is one of ours: a web address, a folder or an
+        // entry of the Start menu's own list. No arguments.
+        let code = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNOACTIVATE) };
+        if code.0 as isize <= 32 {
+            return Err(format!("open: Windows could not open it (code {})", code.0 as isize));
+        }
+        let browser = if web { default_browser() } else { None };
+        let at = Instant::now();
+        while at.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(40));
+            // A new window, or a new tab in the browser that is open.
+            let found = app_windows().find(|w| !before.contains(&w.hwnd) && !is_helper(w.hwnd)).or_else(|| {
+                let exe = browser.as_deref().filter(|_| at.elapsed() > Duration::from_millis(250))?;
+                app_windows().find(|w| {
+                    probe::image_path(winlist::owner(w).0).is_some_and(|p| p.to_lowercase().ends_with(&format!("\\{exe}")))
+                })
+            });
+            if let Some(w) = found {
+                raise_behind(probe::hwnd(w.hwnd));
+                return Ok(Some(w.hwnd));
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// The window that came up since the last app was started, topmost first.

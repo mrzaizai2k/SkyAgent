@@ -56,7 +56,7 @@ async function waitReady(){
 }
 
 let adding=Promise.resolve();
-async function submit(task){
+async function submit(task,done=[]){
  task=task.trim();
  if(!task)return;
  if(busy){
@@ -83,7 +83,7 @@ async function submit(task){
  let rest=[];
  document.body.classList.add("busy");
  $("task").placeholder="Add a message…";
- message("");rows=[{t:task,s:"now"}];doing("Thinking…");
+ message("");rows=[...done.map(t=>({t,s:"done"})),{t:task,s:"now"}];doing("Thinking…");
  const start=performance.now();
  const tick=()=>{$("timer").textContent=((performance.now()-start)/1000).toFixed(1)+" s"};
  const timer=setInterval(tick,100);
@@ -104,7 +104,7 @@ async function submit(task){
  };
  try{
   await waitReady();
-  await invoke("run",{task,updates});
+  await invoke("run",{task,done,updates});
   ok=true;message(said||last);
  }catch(err){message(String(err))}
  finally{
@@ -121,16 +121,65 @@ async function submit(task){
  if(rest.length&&ok&&!stopped){const [first,...more]=rest;const run=submit(first);more.forEach(submit);return run}
  if(document.hasFocus())$("task").focus();
 }
-$("form").onsubmit=e=>{e.preventDefault();const text=$("task").value;$("task").value="";submit(text)};
+// Spoken words (Windows dictation, Win + H) are acted on while they are said.
+// What only opens something starts at once, behind the bar; the rest needs the
+// keyboard, which the bar holds until the user has finished.
+const NAME_MS=500, SEARCH_MS=1500, END_MS=3000, MORE_MS=6000; // Win + H itself can pause for 2.8 s
+const box=$("task");
+let searchable=[], early=[], lastKey=-1e9, lastWord=0, listening=0;
+invoke("searchable").then(s=>searchable=s,()=>{});
+const note=line=>{invoke("note",{line}).catch(()=>{})};
+const id=c=>(c.kind+" "+(c.name||c.q+"@"+c.site)).toLowerCase();
+const forget=()=>{clearTimeout(listening);early=[]};
+const begin=c=>{
+ const e={id:id(c),t:c.t,s:"now"};
+ early.push(e);rows=early;message("");draw();
+ note(`heard ${early.length} ${c.kind}, words=${box.value.trim().split(/\s+/).length}`);
+ e.ready=invoke("hear",c.kind==="open"?{name:c.name}:{name:c.site,search:c.q})
+  .then(()=>{e.s="done"},()=>{e.s="failed"}).then(()=>{rows=early.filter(e=>e.s!=="failed");if(!busy)draw()});
+};
+const listen=()=>{
+ clearTimeout(listening);
+ const text=box.value, quiet=performance.now()-lastWord;
+ if(!text.trim())return;
+ let next=/(?:and|then|rồi|và|sau đó|,)\s*$/iu.test(text)?MORE_MS:END_MS;
+ if(quiet>=next){note("sent at the pause");finish();return}
+ if(!busy)for(const c of hear(text,searchable)){
+  if(c.dropped||early.some(e=>e.id===id(c)))continue;
+  if(c.kind==="other")break; // it comes first, and it waits
+  const need=c.closed?0:c.kind==="open"?NAME_MS:SEARCH_MS;
+  if(quiet<need){next=Math.min(next,need);break}
+  begin(c);
+ }
+ listening=setTimeout(listen,Math.max(20,next-quiet+5));
+};
+// The user is done: what is left goes to the brain, with what already happened.
+const finish=async()=>{
+ const text=box.value, began=early;
+ forget();box.value="";
+ if(!began.length)return submit(text);
+ await Promise.all(began.map(e=>e.ready));
+ const done=began.filter(e=>e.s==="done"), all=hear(text,searchable);
+ const ran=c=>done.some(e=>e.id===id(c));
+ // "send hi to Mai, no wait, Friday": only the brain can tell what changed.
+ const unclear=all.some((c,i)=>c.dropped&&(c.kind==="other"||!all[i+1]||all[i+1].kind==="other"));
+ const rest=unclear?text:all.filter(c=>!c.dropped&&!ran(c)).map(c=>c.t).join(", then ");
+ if(rest)return submit(rest,done.map(e=>e.t));
+ rows=done.map(({t,s})=>({t,s}));draw();
+};
+$("form").onsubmit=e=>{e.preventDefault();finish()};
 
-// Words that arrive one by one, as speech does; sent at the pause.
-let speech=Promise.resolve();
-window.spoken=text=>{
- speech=speech.then(async()=>{
-  const words=text.split(" ");
-  for(let i=1;i<=words.length;i++){hearing=words.slice(0,i).join(" ");draw();await new Promise(r=>setTimeout(r,330))}
-  hearing=null;submit(text);
- });
+// Tests only: words that arrive in the box the way dictation puts them there.
+window.spoken=async text=>{
+ const words=text.split(" ");
+ box.value="";forget();
+ for(const w of words){
+  if(/^\[\d+\]$/.test(w)){await new Promise(r=>setTimeout(r,+w.slice(1,-1)));continue} // [2800]: a pause
+  box.value+=(box.value?" ":"")+w;
+  box.dispatchEvent(new InputEvent("input",{inputType:"insertCompositionText",data:w}));
+  note(`word ${w.length}`);
+  await new Promise(r=>setTimeout(r,330));
+ }
 };
 
 $("stop").onclick=()=>{stopped=true;doing("Stopping…");invoke("stop")};
@@ -149,7 +198,19 @@ document.body.onmousemove=e=>{
 };
 // "open Opera and ": that app may start loading while the rest is typed.
 let preloaded="";
-$("task").oninput=()=>{
+// Typed on the keyboard: a real key comes just before the text changes.
+box.addEventListener("keydown",e=>{if(e.code)lastKey=performance.now()});
+$("task").oninput=e=>{
+ box.scrollLeft=box.scrollWidth; // the newest words stay in sight
+ const now=performance.now();
+ clearTimeout(listening);
+ if(!box.value.trim())early=[];
+ else if(now-lastKey>150&&!/^(insertFrom|delete|history)/.test(e.inputType||"")){
+  lastWord=now;
+  if(busy)invoke("typing",{on:true});
+  if($("msg").textContent)message("");
+  listen();return;
+ }
  if($("msg").textContent)message("");
  if(busy)invoke("typing",{on:!!$("task").value});
  const text=$("task").value;

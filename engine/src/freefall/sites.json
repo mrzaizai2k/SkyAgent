@@ -1,0 +1,29 @@
+{
+  "open": {
+    "facebook": "https://www.facebook.com",
+    "fb": "https://www.facebook.com",
+    "messenger": "https://www.facebook.com/messages",
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "google drive": "https://drive.google.com",
+    "google maps": "https://www.google.com/maps",
+    "threads": "https://www.threads.com",
+    "instagram": "https://www.instagram.com",
+    "tiktok": "https://www.tiktok.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "shopee": "https://shopee.vn"
+  },
+  "search": {
+    "google": "https://www.google.com/search?q=",
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "facebook": "https://www.facebook.com/search/top?q=",
+    "fb": "https://www.facebook.com/search/top?q=",
+    "threads": "https://www.threads.com/search?q=",
+    "tiktok": "https://www.tiktok.com/search?q=",
+    "shopee": "https://shopee.vn/search?keyword=",
+    "google maps": "https://www.google.com/maps/search/",
+    "github": "https://github.com/search?q="
+  }
+}

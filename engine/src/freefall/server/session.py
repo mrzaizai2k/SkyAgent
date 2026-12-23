@@ -282,6 +282,7 @@ class Session:
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
         self.early_phrases: list[str] = []  # said before the planner was there
+        self.done_phrases: list[str] = []  # done by the bar while they were said
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -833,6 +834,12 @@ class Session:
                 add = d.get("add", False)
                 if not isinstance(add, bool) or (add and (replay or spoken or required)):
                     raise ValueError("invalid add flag")
+                done = d.get("done", [])
+                if (
+                    not isinstance(done, list) or len(done) > 8 or (done and (replay or spoken or required or add))
+                    or not all(isinstance(t, str) and 0 < len(t) <= 200 for t in done)
+                ):
+                    raise ValueError("invalid done list")
                 running = self.planning
                 if add and running is not None and self.job is not None and not self.job.done():
                     # Typed in the bar while a task runs: the task takes it in
@@ -847,6 +854,8 @@ class Session:
                     await self.heard(d["text"])
                 else:
                     self.request_pointer = _point(d.get("pointer"))
+                    self.idle()
+                    self.done_phrases = [" ".join(t.split()) for t in done]
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     await self.start(d["text"], user=not replay)
@@ -1380,6 +1389,7 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b.early_phrases, self.early_phrases = [*b.early_phrases, *self.early_phrases], []
+                b.done_phrases = self.done_phrases
                 self.planning = b
                 pointer = getattr(b, "pointer", None)
                 if pointer is not None:

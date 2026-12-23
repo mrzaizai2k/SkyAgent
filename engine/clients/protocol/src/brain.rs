@@ -91,6 +91,9 @@ pub struct InputTextAppend {
     /// More words for the task that is running, not a new task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add: Option<bool>,
+    /// What the client already did while the user was still speaking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

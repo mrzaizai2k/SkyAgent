@@ -509,6 +509,7 @@ class Brain:
         self._done_summary: str | None = None
         self.phrases = Phrases()  # what the user said, one by one
         self.early_phrases: list[str] = []  # said before the first plan
+        self.done_phrases: list[str] = []  # done by the bar before the task began
         self._asked_at = 0
         self._last_dispatch_t: float | None = None
         self._own_interrupt = False  # the last interrupt was a changed plan or a refused line
@@ -2491,7 +2492,7 @@ class Brain:
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
-        self.phrases = Phrases(task)
+        self.phrases = Phrases(task, self.done_phrases)
         for text in self.early_phrases:
             self.phrases.add(text)
         self.phrases_changed()

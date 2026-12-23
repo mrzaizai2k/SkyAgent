@@ -137,3 +137,11 @@ def test_a_task_about_buying_is_not_a_purchase():
     assert verdict("Pressing Enter pays for the order.") == "harmful"
     assert verdict("Deletes the file 'notes.txt'.") == "harmful"
     assert verdict("Opens a page that deletes the account.", 'open "https://x.com/delete"') == "harmful"
+
+
+def test_what_the_bar_did_while_the_user_spoke_is_not_done_again():
+    p = Phrases("search for Hanoi", ["open Facebook"])
+    assert p.rows() == [{"t": "open Facebook", "s": "done"}, {"t": "search for Hanoi", "s": "now"}]
+    assert "part 1 [done]: open Facebook" in p.prompt() and "part 2 [DOING NOW]: search for Hanoi" in p.prompt()
+    assert p.waiting() == [] and p.start(1) == "part 1 is already done"
+    assert Phrases("open Facebook").prompt() == "open Facebook"

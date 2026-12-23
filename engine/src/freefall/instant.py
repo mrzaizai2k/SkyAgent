@@ -35,6 +35,7 @@ import math
 import os
 import re
 import unicodedata
+from pathlib import Path
 from urllib.parse import quote as quote_url
 from dataclasses import dataclass
 
@@ -194,33 +195,10 @@ def _quoted(s: str) -> str | None:
     return None
 
 
-_SITES = {
-    "facebook": "https://www.facebook.com",
-    "fb": "https://www.facebook.com",
-    "messenger": "https://www.facebook.com/messages",
-    "youtube": "https://www.youtube.com",
-    "gmail": "https://mail.google.com",
-    "google": "https://www.google.com",
-    "google drive": "https://drive.google.com",
-    "google maps": "https://www.google.com/maps",
-    "threads": "https://www.threads.com",
-    "instagram": "https://www.instagram.com",
-    "tiktok": "https://www.tiktok.com",
-    "github": "https://github.com",
-    "chatgpt": "https://chatgpt.com",
-    "shopee": "https://shopee.vn",
-}
-_SEARCHES = {
-    "google": "https://www.google.com/search?q=",
-    "youtube": "https://www.youtube.com/results?search_query=",
-    "facebook": "https://www.facebook.com/search/top?q=",
-    "fb": "https://www.facebook.com/search/top?q=",
-    "threads": "https://www.threads.com/search?q=",
-    "tiktok": "https://www.tiktok.com/search?q=",
-    "shopee": "https://shopee.vn/search?keyword=",
-    "google maps": "https://www.google.com/maps/search/",
-    "github": "https://github.com/search?q=",
-}
+# Shared with the bar (app/src/main.rs), which opens them while the user speaks.
+_KNOWN = json.loads(Path(__file__).with_name("sites.json").read_text(encoding="utf-8"))
+_SITES: dict[str, str] = _KNOWN["open"]
+_SEARCHES: dict[str, str] = _KNOWN["search"]
 _IN_BROWSER = r"(?:\s+(?:on|in|with|using|trên|bằng)\s+(?P<browser>(?:microsoft )?edge|(?:google )?chrome|firefox|brave|opera))"
 _OPEN_SITE = re.compile(r"^(?:open|mở)\s+(?P<site>[\w ]+?)" + _IN_BROWSER + "$", re.I)
 _SEARCH_SITE = re.compile(
