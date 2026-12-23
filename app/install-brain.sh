@@ -6,7 +6,7 @@ export TMPDIR="$venv/tmp" UV_CACHE_DIR="$venv/cache" PIP_CACHE_DIR="$venv/cache"
 export PATH="$HOME/.local/bin:$PATH"
 if [ ! -x "$venv/bin/python" ]; then
     if command -v uv >/dev/null; then
-        uv venv --no-python-downloads --python '>=3.11' "$venv"
+        uv venv --allow-existing --no-python-downloads --python '>=3.11' "$venv"
     else
         python3 -m venv "$venv"
     fi
