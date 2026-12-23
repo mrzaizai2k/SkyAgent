@@ -18,7 +18,7 @@ class Gemini:
     """Answers every end of speech with how many loud chunks it got."""
 
     def __init__(self):
-        self.sessions, self.chunks, self.ends, self.drop_at = 0, [], 0, None
+        self.sessions, self.chunks, self.ends, self.drop_at, self.leave_at = 0, [], 0, None, None
 
     async def __call__(self, ws):
         assert ws.request.headers["x-goog-api-key"] == KEY
@@ -35,6 +35,9 @@ class Gemini:
                     self.drop_at = None
                     await ws.close(1011)
                     return
+                if self.leave_at == n:
+                    self.leave_at = None
+                    await ws.send(json.dumps({"goAway": {"timeLeft": "50s"}}))
                 await ws.send(json.dumps({"serverContent": {"interimInputTranscription": {"text": f" {n}"}}}))
             else:
                 self.ends += 1
@@ -115,6 +118,22 @@ def test_a_session_that_gets_too_old_while_speaking_loses_no_sound(tmp_path):
             assert gemini.sessions > 1
             loud = [c for c in gemini.chunks if not c.startswith("AAAA")]
             assert len(loud) == 20  # each once
+
+    asyncio.run(go())
+
+
+def test_a_warning_from_gemini_moves_on_to_a_new_session(tmp_path):
+    async def go():
+        async with bar(tmp_path) as (ws, gemini):
+            gemini.leave_at = 4
+            for _ in range(20):
+                await ws.send(LOUD)
+                await asyncio.sleep(0.02)
+            await say(ws, 0)
+            await until(ws, "final")
+            await asyncio.sleep(0.4)
+            assert gemini.sessions == 2
+            assert len([c for c in gemini.chunks if not c.startswith("AAAA")]) == 20
 
     asyncio.run(go())
 

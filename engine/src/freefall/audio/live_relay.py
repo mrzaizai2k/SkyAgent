@@ -2,7 +2,8 @@
 
 The bar connects on this computer and sends 16 kHz mono PCM for as long as its
 mic is on. Only speech goes on to Gemini, so silence costs nothing and never
-ends the session. Gemini's own sessions are short (10 minutes): one is opened
+ends the session. Gemini's own sessions are short (it ended one after
+9 minutes, warning 50 s before): one is opened
 when someone speaks and closed after a quiet minute, or at a pause before it
 gets too old. The API key stays in this process.
 """
@@ -105,8 +106,8 @@ class Relay:
     """One microphone session of the bar."""
 
     idle_s = 60.0  # quiet this long: the Gemini session is closed
-    old_s = 480.0  # from this age it is replaced at the next pause
-    max_s = 570.0  # and at this age even while someone speaks
+    old_s = 420.0  # from this age it is replaced at the next pause
+    max_s = 480.0  # and at this age even while someone speaks
     final_s = 2.0  # wait this long for the last words of a session
 
     def __init__(self, emit, key: str, usage: Usage, names: list[str], url: str = URL):
@@ -220,7 +221,10 @@ class Relay:
     async def read(self, up) -> None:
         with contextlib.suppress(websockets.ConnectionClosed):
             async for raw in up:
-                c = json.loads(raw).get("serverContent") or {}
+                m = json.loads(raw)
+                if "goAway" in m:
+                    self.opened = -1e9  # as old as can be: replaced with the next sound or pause
+                c = m.get("serverContent") or {}
                 if text := (c.get("interimInputTranscription") or {}).get("text"):
                     await self.emit({"type": "interim", "text": text.strip()})
                 if text := (c.get("inputTranscription") or {}).get("text"):
