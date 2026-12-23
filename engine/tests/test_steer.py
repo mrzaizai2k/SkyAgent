@@ -165,3 +165,28 @@ def test_no_method_is_written_twice_in_a_class():
         if isinstance(c, ast.ClassDef):
             names = [f.name for f in c.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and not f.decorator_list]
             assert len(names) == len(set(names)), c.name
+
+
+def test_a_search_box_and_its_button_with_one_name():
+    box, go = dict(role="combobox", title="Search"), dict(role="button", title="Search")
+    pair = [(59, box), (60, go)]
+    assert steer.search_or_go(pair, typed=False) == 59
+    assert steer.search_or_go(pair, typed=True) == 60
+    assert steer.search_or_go([(1, go), (2, go)], typed=False) is None
+    assert steer.search_or_go([(1, box), (2, box)], typed=False) is None
+
+
+def test_tapping_search_does_not_ask_which_one(monkeypatch):
+    screen = [("combobox", "Search"), ("button", "Search")]
+    for lines, x in ((['tap "Search"'], 10), (['tap "Search"', 'type "lofi"', 'tap "Search"'], 20)):
+        b, pc, _ = scenario(monkeypatch, lines, {}, start=screen)
+        assert b.plans == 0 and pc.ran == lines and b._tapped[0] == x  # the box, then the button
+    b, pc, _ = scenario(monkeypatch, ['tap "Go"'], {}, start=[("button", "Go"), ("button", "Go")])
+    assert not pc.ran and b.plans == 1 and "button at 14 14, button at 24 14" in b.feedback[-1]
+
+
+def test_the_write_first_rule_has_a_switch(monkeypatch):
+    for value, there in (("1", True), ("0", False)):
+        monkeypatch.setenv("SKYAGENT_WRITE_FIRST", value)
+        b, _, _ = scenario(monkeypatch, ["press tab"], {})
+        assert (steer.WRITE_FIRST in b.hints) is there

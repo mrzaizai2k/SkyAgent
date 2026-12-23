@@ -45,7 +45,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .steer import FAST_HINT, STEER_PROMPT
+from .steer import FAST_HINT, STEER_PROMPT, WRITE_FIRST
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
 
@@ -1108,6 +1108,8 @@ class Session:
                 b.strong = get_provider(strong, cfg)
                 b.strong.effort = "medium"
                 b.hints.append(FAST_HINT)
+            if os.environ.get("SKYAGENT_WRITE_FIRST", "1") != "0":
+                b.hints.append(WRITE_FIRST)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []

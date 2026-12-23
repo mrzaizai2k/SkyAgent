@@ -190,6 +190,13 @@ pub fn typed(text: &str) -> Vec<Typed> {
 /// a line takes at most about 15 s, inside its 30 s wait for the command.
 pub const TYPE_GAP_MS: u64 = 15;
 
+/// A drag goes in small steps: a web page (Canva) that sees the button go
+/// down, one jump and the button go up at once takes it for a click.
+pub const DRAG_STEPS: u32 = 10;
+pub const DRAG_STEP_MS: u64 = 25;
+/// After the button went down, and before it goes up.
+pub const DRAG_REST_MS: u64 = 80;
+
 /// Drive mode types one character per SendInput call, with [`TYPE_GAP_MS`]
 /// between characters: each `Unicode` event becomes one event per character
 /// with a pause between them, and `drive` sends each run between pauses as
@@ -197,11 +204,39 @@ pub const TYPE_GAP_MS: u64 = 15;
 /// for a stop there). A character is never split (a surrogate pair stays in
 /// one call), and CR LF stays one Return, as `typed` sends it. Grapheme
 /// clusters of several characters (ZWJ emoji, flags, combining accents) do
-/// go out over several calls.
+/// go out over several calls. A whole drag (`drag X1 Y1 X2 Y2`) becomes
+/// [`DRAG_STEPS`] moves with pauses, checked for a stop the same way.
 pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     let mut out = Vec::with_capacity(events.len());
     let mut gap = Vec::with_capacity(events.len());
-    for e in events {
+    for (i, e) in events.iter().enumerate() {
+        if i >= 2
+            && let [
+                PlannedEvent::MouseMove { x: x1, y: y1 },
+                PlannedEvent::MouseDown { button },
+                PlannedEvent::MouseMove { x: x2, y: y2 },
+                PlannedEvent::MouseUp { button: up },
+            ] = &events[i - 2..events.len().min(i + 2)]
+            && button == up
+        {
+            for step in 0..=DRAG_STEPS {
+                if step > 0 {
+                    let part = f64::from(step) / f64::from(DRAG_STEPS);
+                    // The last one is the end itself, not a rounded sum.
+                    let to = |a: f64, b: f64| if step == DRAG_STEPS { b } else { a + (b - a) * part };
+                    out.push(PlannedEvent::MouseMove {
+                        x: to(*x1, *x2),
+                        y: to(*y1, *y2),
+                    });
+                    gap.push(false);
+                }
+                out.push(PlannedEvent::Sleep {
+                    ms: if step == 0 || step == DRAG_STEPS { DRAG_REST_MS } else { DRAG_STEP_MS },
+                });
+                gap.push(true);
+            }
+            continue;
+        }
         let PlannedEvent::Unicode { text } = e else {
             out.push(e.clone());
             gap.push(false);
@@ -1050,6 +1085,53 @@ mod tests {
                 PlannedEvent::Sleep { ms: 5 },
             ]
         );
+    }
+
+    #[test]
+    fn a_drag_goes_in_small_steps_and_lets_go_when_stopped() {
+        let drag = [
+            PlannedEvent::MouseMove { x: 100.0, y: 200.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 200.0, y: 100.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (paced, gaps) = pace_typing(&drag);
+        let moves: Vec<_> = paced
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 1 + DRAG_STEPS as usize);
+        assert_eq!((moves[0], moves[1]), ((100.0, 200.0), (110.0, 190.0)));
+        assert_eq!(moves.last(), Some(&(200.0, 100.0)), "ends exactly where asked");
+        assert_eq!(paced.last(), Some(&PlannedEvent::MouseUp { button: Button::Left }));
+        assert_eq!(gaps.iter().filter(|g| **g).count(), 1 + DRAG_STEPS as usize);
+        // A click and a plain move stay as they were.
+        assert_eq!(pace_typing(&drag[..2]).0, drag[..2]);
+        for stop_at in [1, 5] {
+            let (mut held, mut sent, mut n) = (Held::default(), Vec::new(), 0);
+            let stopped = drive(
+                &drag,
+                SCREEN,
+                &no_layout,
+                &mut held,
+                &mut |b, _| {
+                    sent.extend_from_slice(b);
+                    b.len()
+                },
+                &mut |_| {},
+                &mut |_, held| {
+                    n += 1;
+                    assert_eq!(held.names(), ["mouse_left"]);
+                    if n == stop_at { Err("stopped".into()) } else { Ok(()) }
+                },
+            );
+            assert_eq!(stopped, Err("stopped".into()));
+            assert!(held.is_empty());
+            assert!(matches!(sent.last(), Some(Record::Mouse { flags: 0x0004, .. })), "the button goes up");
+        }
     }
 
     #[test]
