@@ -52,10 +52,40 @@ def test_anything_else_is_left_to_the_model(monkeypatch, fast, after):
     assert done == [TAP] and looks == ["Tào Lao"]
 
 
-def test_a_chat_that_was_open_already_proves_nothing(monkeypatch, fast):
+def test_a_chat_that_was_open_already_is_open(monkeypatch, fast):
     start = [*LIST, ("field", "Viết cho Tào Lao")]
+    _, pc, _ = scenario(monkeypatch, LINES, {TAP: [*start, ("text", "x")]}, start=start)
+    assert pc.ran == [TAP, 'type "hi"']
+
+
+def test_with_two_chats_open_the_model_looks(monkeypatch, fast):
+    start = [*LIST, ("field", "Viết cho Tào Lao"), ("field", "Viết cho Văn Tới")]
     _, pc, looks = scenario(monkeypatch, LINES, {TAP: [*start, ("text", "x")]}, start=start)
     assert pc.ran == [TAP] and looks
+
+
+def table(*els):
+    return parse_table(dict(table="t", frame_seq=1, frame=[1280, 720], elements=[
+        dict(n=i, role=r, title=t, x=x, y=y, w=80, h=20) for i, (r, t, x, y) in enumerate(els, 1)]))
+
+
+PANEL_OF_CHATS = [("text", "Đoạn chat", 1000, 50), ("text", "Tào Lao", 1050, 120), ("link", "Gia Đình", 1050, 170)]
+
+
+def test_only_the_title_of_a_new_panel_counts():
+    before = {"đóng đoạn chat", "messenger"}
+    assert fastcheck.opened(table(*PANEL_OF_CHATS), "đoạn chat", before) == "đoạn chat"
+    assert fastcheck.opened(table(*PANEL_OF_CHATS), "tào lao", before) is None  # a row in it
+    assert fastcheck.opened(table(*PANEL_OF_CHATS), "đoạn chat", before, clicked=False) is None
+    assert fastcheck.opened(table(*PANEL_OF_CHATS), "đoạn chat", {"đoạn chat"}) is None
+
+
+def test_a_dialog_is_gone_when_windows_stops_naming_it():
+    ask, rest = "bạn muốn thu hồi tin nhắn này?", [("button", "a", 0, 0), ("button", "b", 0, 40), ("text", "c", 0, 80)]
+    assert fastcheck.gone(table(*rest), ask, {ask, "gỡ"})
+    assert not fastcheck.gone(table(*rest, ("text", ask, 0, 90)), ask, {ask})
+    assert not fastcheck.gone(table(*rest), ask, {"gỡ"})  # never seen: no proof
+    assert not fastcheck.gone(None, ask, {ask}) and not fastcheck.gone(table(), ask, {ask})
 
 
 def test_switched_off_the_model_answers(monkeypatch):

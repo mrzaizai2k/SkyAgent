@@ -458,11 +458,11 @@ class Steering:
         if after is not None and (f is None or f.t <= after):
             f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
         looking = shown = reading = read = None
-        fast, reads, times = fastcheck.fast_on() and not gone_how and before is not None, 0, {}
+        fast, reads, times = fastcheck.fast_on() and before is not None, 0, {}
         did = self._last_did
         sent_it = did.startswith("press return") or (did.startswith("type ") and did.rstrip('"').endswith("\\n"))
         # Text only typed stands in its box and proves nothing; other keys are the model's to judge.
-        can_read = fast and self._before_frame is not None and (sent_it or not self._keys_last) and len(want.split()) <= 25
+        can_read = fast and not gone_how and self._before_frame is not None and (sent_it or not self._keys_last) and len(want.split()) <= 25
         opened_app, ask_at = not gone_how and self._names_opened(cmd.args["text"]), 0.0
         seen, there, looks = "unsure", "", 0
         try:
@@ -482,6 +482,12 @@ class Steering:
                 table = None
                 if self.elements is not None and f is not None:
                     table = await self.elements.wait_for(f.seq, f.width, f.height, 0.02, self._since(f, after))
+                if fast and gone_how and f is not None and f.meta.get("foreground") == self._before_front and (
+                    fastcheck.gone(table, want, before)
+                ):
+                    times["windows"] = gone
+                    self._grade(cmd, "windows", times, f, began)
+                    return self._passed(cmd, timing, "gone, says Windows", f)
                 if gone_how:
                     table = None  # a name on the screen says nothing about what is gone
                 same = f is not None and f.meta.get("foreground") == self._before_front
@@ -511,9 +517,11 @@ class Steering:
                         proved = before is not None and not any(want in name for name in before)
                     if proved:
                         return self._passed(cmd, timing, "seen in the window", f)
-                if fast and (new := fastcheck.opened(table, place, before)):
+                if fast and not gone_how and (new := fastcheck.opened(
+                    table, place, before, clicked=not self._keys_last, tapped=_norm(self._tapped[2]) if self._tapped and did.startswith("tap ") else ""
+                )):
                     times["windows"] = gone
-                    self._log_check(f"new since the last step: {quote(new)}")
+                    self._log_check(f"Windows names it: {quote(new)}")
                     self._grade(cmd, "windows", times, f, began)
                     return self._passed(cmd, timing, "seen in the window (new)", f)
                 if reading is not None and reading.done():
@@ -593,7 +601,10 @@ class Steering:
             front = frame.meta.get("foreground")
             shown = next((x for x in reversed(ring.frames()) if x.meta.get("foreground") == front), None) or frame
             start = clock.now()
-            seen, there = await look(provider, task=task, did=did, expected=cmd.args["text"], frame=shown)
+            wanted = cmd.args["text"]
+            if cmd.args.get("gone"):
+                wanted = f"no window of {quote(wanted)} is open any more"
+            seen, there = await look(provider, task=task, did=did, expected=wanted, frame=shown)
             took = f"{seen} {waited + clock.now() - start:.2f}s"
             self._note_grade(cmd, by, {**times, "ai": took}, late, f" | {there}" if seen != "yes" and there else "")
 

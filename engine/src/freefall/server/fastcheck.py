@@ -29,6 +29,8 @@ HEAD = 48  # pixels below the edge of a new panel: its title, not a row further 
 MOVED = 20
 EDGE = 6  # shades: a dark panel on a dark page
 PANEL_W = 160
+_LISTED = {"link", "row", "cell", "menuitem", "AXLink", "AXRow", "AXCell", "AXMenuItem", *TEXT_FIELDS}
+_WRITE = re.compile(r"\b(message|reply|comment|write|viết|nhắn|tin nhắn|trả lời|bình luận)\b", re.I)
 _CLOSES = re.compile(r"\b(close|đóng)\b", re.I)
 
 
@@ -40,21 +42,46 @@ def safety_off() -> bool:
     return os.environ.get("SKYAGENT_SAFETY", "1") == "0"
 
 
-def opened(table, place: str, before: set[str]) -> str | None:
-    """A message box or close button that names the place and was not there
-    before. Rows, links and results never count: a listed chat is not open."""
+def _name(el) -> str:
+    return " ".join(element_name(el).casefold().split())
+
+
+def opened(table, place: str, before: set[str], *, clicked: bool = True, tapped: str = "") -> str | None:
+    """What shows that the place is open: its own message box or close button,
+    or its title on a panel that just appeared. Rows, links and results never
+    count: a listed chat is not open."""
     if table is None or len(place) < 3:
         return None
     whole = re.compile(rf"(?<!\w){re.escape(place)}(?!\w)")
-    for el in table.elements.values():
-        name = " ".join(element_name(el).casefold().split())
-        if name == place or name in before or not whole.search(name):
+    els = [(el, _name(el)) for el in table.elements.values()]
+    boxes = [n for el, n in els if el["role"] in TEXT_FIELDS and el.get("enabled") is not False and _WRITE.search(n)]
+    for el, name in els:
+        if name == place or not whole.search(name):
             continue
         if el["role"] in TEXT_FIELDS and el.get("enabled") is not False:
+            # There before: open already. Certain when it is the only such box, or the one just clicked.
+            if name not in before or boxes == [name] or tapped == name:
+                return name
+        elif el["role"] in ("button", "AXButton") and _CLOSES.search(name) and name not in before:
             return name
-        if el["role"] in ("button", "AXButton") and _CLOSES.search(name):
-            return name
+    if clicked:
+        new = [(el, n) for el, n in els if n and n not in before and el["role"] not in ("window", "document", "AXWindow")]
+        for el, name in new:
+            if name == place and el["role"] not in _LISTED and len(new) >= 3 and not any(
+                other["y"] < el["y"] - 4 and other["x"] < el["x"] + PANEL_W and el["x"] < other["x"] + other["w"] + PANEL_W
+                for other, _ in new
+            ):
+                return name
     return None
+
+
+def gone(table, text: str, before: set[str]) -> bool:
+    """A box or message Windows named before the step and names no more."""
+    if table is None or table.truncated or len(text) < 3 or len(table) < 3:
+        return False
+    return any(text in name for name in before) and not any(
+        text in _name(el) or text in " ".join(str(el.get("value") or "").casefold().split()) for el in table.elements.values()
+    )
 
 
 def _letters(text: str) -> str:
