@@ -279,7 +279,7 @@ fn guard(events: Vec<UserEvent>, kill: &mut KillSwitch, stop: bool) -> Vec<UserE
     Vec::new()
 }
 
-fn session(hwnd: isize, task: &str, done: &[String], token: String, notify: impl Fn(String) -> R<()>) -> R<()> {
+fn session(hwnd: isize, task: &str, done: &[String], maybe: bool, token: String, notify: impl Fn(String) -> R<()>) -> R<()> {
     let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
     win::init()?;
     let monitor = win::monitor::Monitor::start()?;
@@ -295,7 +295,7 @@ fn session(hwnd: isize, task: &str, done: &[String], token: String, notify: impl
     c.set_confirmer(Box::new(move |summary| allow_step(hwnd, summary)));
     c.set_opener(Box::new(win::open::open));
     c.set_closer(Box::new(win::close::close));
-    run_task(c, task, done, notify, hwnd)
+    run_task(c, task, done, maybe, notify, hwnd)
 }
 
 /// The bar stays in sight during a task, above apps the task opened, without
@@ -320,6 +320,7 @@ fn run_task(
     mut c: Client<WsTransport>,
     task: &str,
     done: &[String],
+    maybe: bool,
     notify: impl Fn(String) -> R<()>,
     hwnd: isize,
 ) -> R<()> {
@@ -337,7 +338,7 @@ fn run_task(
     if !c.capture_once()? {
         return Err("No frame".into());
     }
-    c.send_text_after(task, done)?;
+    c.send_text_after(task, done, maybe)?;
     let start = Instant::now();
     let mut last = c.now();
     let mut count = 0;
@@ -840,6 +841,7 @@ async fn run(
     window: tauri::WebviewWindow,
     task: String,
     done: Option<Vec<String>>,
+    maybe: Option<bool>,
     updates: Channel<String>,
     services: tauri::State<'_, Services>,
 ) -> R<()> {
@@ -869,7 +871,7 @@ async fn run(
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
                 win::open::focus_an_app();
                 win::open::open_early(&task);
-                session(hwnd, &task, &done, token, |s| {
+                session(hwnd, &task, &done, maybe == Some(true), token, |s| {
                     updates.send(s).map_err(|e| e.to_string())
                 })
             })
@@ -889,13 +891,19 @@ fn main() {
         // A second launch shows the running bar at once.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // Tests only: words that arrive as speech would, without keys.
-            if cfg!(debug_assertions) && args.get(1).is_some_and(|a| a == "--say") {
+            // `--hear`: a finished sentence, as from SkyAgent's own microphone.
+            let how = args.get(1).map_or("", |a| a.as_str());
+            if cfg!(debug_assertions) && (how == "--say" || how == "--hear") {
                 let words = serde_json::to_string(&args[2..].join(" ")).unwrap_or_default();
                 if let Some(window) = app.get_webview_window("main") {
                     if !window.is_visible().unwrap_or(false) {
                         show(app);
                     }
-                    let _ = window.eval(format!("spoken({words})"));
+                    let _ = window.eval(if how == "--hear" {
+                        format!("heard({{type:'final',text:{words}}})")
+                    } else {
+                        format!("spoken({words})")
+                    });
                 }
                 return;
             }

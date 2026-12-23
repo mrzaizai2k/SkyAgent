@@ -49,17 +49,26 @@ def adds(text: str) -> bool:
     return bool(_ADDS.match(text.strip())) and not is_correction(text) and not _CHANGE.search(text)
 
 
+def overheard(text: str, n: int) -> str:
+    return (
+        f"The microphone is always on, so {text!r} may have been said to somebody else. Decide first. If it asks "
+        "for anything, also indirectly or with misheard words, do it: that is the normal case. Only if it asks you "
+        f'for nothing (small talk, a remark, talk with other people), write skip {n} "not for me" and nothing else.'
+    )
+
+
 @dataclass
 class Phrase:
     text: str
     state: str = "waiting"  # waiting, now, done, skipped, ignored
     sure: bool = False  # the user clicked it: it is meant for SkyAgent
+    maybe: bool = False  # overheard with no task running: it may be for nobody
 
 
 class Phrases:
-    def __init__(self, first: str = "", done: Sequence[str] = ()):
+    def __init__(self, first: str = "", done: Sequence[str] = (), maybe: bool = False):
         """done: what the bar already did while the user was still speaking."""
-        self.items = [*(Phrase(text, "done") for text in done), Phrase(first, "now")]
+        self.items = [*(Phrase(text, "done") for text in done), Phrase(first, "now", maybe=maybe)]
 
     def add(self, text: str) -> int:
         again = any(p.state == "ignored" and p.text == text for p in self.items)
@@ -96,7 +105,7 @@ class Phrases:
         if self.items[n - 1].state == "done":
             return f"part {n} is already done"
         if NOT_FOR_ME.search(reason):
-            if n == 1 or self.items[n - 1].state == "now":
+            if not self.items[n - 1].maybe and (n == 1 or self.items[n - 1].state == "now"):
                 return f"part {n} is what you are doing"
             if self.items[n - 1].sure:
                 return f"the user clicked part {n}: it is meant for you"

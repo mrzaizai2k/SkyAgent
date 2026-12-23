@@ -1,8 +1,8 @@
 // What to do with words from SkyAgent's own microphone. The mic is always on,
-// so with no task running only sentences that ask for something run. While a
-// task runs, every sentence goes to the planner, which decides what it is.
+// so with no task running a sentence that plainly asks for something runs, and
+// any other goes to the planner as "maybe": it does it, or says it was not for it.
 // h: hear(text,site), busy(), asked(), open(command)->Promise<bool>,
-//    run(text,done), stop(), ignore(text), note(what,text)?, later(fn,ms)?,
+//    run(text,done,maybe), stop(), note(what,text)?, later(fn,ms)?,
 //    recent()?: a task ended a moment ago, from(text)?, nice(text)?
 (root=>{
 const ALONE=/^(?:(?:ok(?:ay)?|hey|please|uh+|um+|ờ|à)[\s,.!]+)*(?:stop(?:[\s,.!]+stop)*|stop it|dừng(?: lại)?(?:[\s,.!]+dừng(?: lại)?)*|hủy|huỷ|cancel)(?:[\s,.!]+(?:please|đi|ngay))*[\s,.!]*$/iu;
@@ -23,12 +23,12 @@ class Speech{
  fresh(){this.before=[];this.fired=[]}
  parse(text){return this.h.hear(text,this.now()-this.siteAt<RECENT?this.site:"")}
  whole(text){return this.held?this.held+" "+text:text}
- send(text){
+ send(text,maybe=false){
   const done=this.opened.filter(o=>this.now()-o.at<RECENT).map(o=>o.t).slice(-8);
   this.opened=[];
   // What did not open by itself comes first.
   const before=this.failed.map(f=>{f.ok=true;return f.c.t});this.failed=[];
-  this.h.run([...before,text].filter(Boolean).join(", then "),this.h.busy()?[]:done);
+  this.h.run([...before,text].filter(Boolean).join(", then "),this.h.busy()?[]:done,maybe&&!before.length);
  }
  // instead: what was opened for these words before they were heard in full.
  fire(i,c,instead){
@@ -80,7 +80,11 @@ class Speech{
   if(!cmds.length)return;
   if(!fired.length){
    if(this.h.busy()){this.chain=this.chain.then(()=>this.send(text));return}
-   if(!cmds[0].verb&&!cmds.some(c=>c.sorry||c.dropped)&&!this.h.asked()&&!(GOES_ON.test(text)&&this.h.recent?.())){this.h.ignore(text);return}
+   if(!cmds[0].verb&&!cmds.some(c=>c.sorry||c.dropped)&&!this.h.asked()&&!(GOES_ON.test(text)&&this.h.recent?.())){
+    // No command word found: the planner decides, not a list of words.
+    this.h.note?.("maybe a request",text);
+    this.chain=this.chain.then(()=>this.send(text,true));return;
+   }
   }
   // "send hi to Mai, no wait, Friday": only the brain can tell what changed.
   const unclear=cmds.some((c,i)=>c.dropped&&(c.kind==="other"||!cmds[i+1]||cmds[i+1].kind==="other"))

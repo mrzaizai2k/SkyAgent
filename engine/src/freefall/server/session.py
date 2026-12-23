@@ -289,6 +289,7 @@ class Session:
         self.tasks = TaskStore(next_id=task_ids)
         self.early_phrases: list[str] = []  # said before the planner was there
         self.done_phrases: list[str] = []  # done by the bar while they were said
+        self.maybe = False  # heard by the open microphone: perhaps not a request
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -846,6 +847,9 @@ class Session:
                     or not all(isinstance(t, str) and 0 < len(t) <= 200 for t in done)
                 ):
                     raise ValueError("invalid done list")
+                maybe = d.get("maybe", False)
+                if not isinstance(maybe, bool) or (maybe and (replay or spoken or required or add)):
+                    raise ValueError("invalid maybe flag")
                 running = self.planning
                 if add and running is not None and self.job is not None and not self.job.done():
                     # Typed in the bar while a task runs: the task takes it in
@@ -862,6 +866,7 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     self.idle()
                     self.done_phrases = [" ".join(t.split()) for t in done]
+                    self.maybe = maybe
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     await self.start(d["text"], user=not replay)
@@ -1395,7 +1400,7 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b.early_phrases, self.early_phrases = [*b.early_phrases, *self.early_phrases], []
-                b.done_phrases = self.done_phrases
+                b.done_phrases, b.maybe = self.done_phrases, self.maybe
                 self.planning = b
                 pointer = getattr(b, "pointer", None)
                 if pointer is not None:
@@ -1418,7 +1423,9 @@ class Session:
                     if pointer is not None and hasattr(pointer, "close"):
                         with suppress(Exception):
                             await pointer.close()
-            if b.cfg.guide:
+            if b.not_for_me:
+                pass  # overheard: not part of the conversation, nothing to learn
+            elif b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]

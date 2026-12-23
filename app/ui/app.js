@@ -61,7 +61,8 @@ let asked=-1e9, ended=-1e9;
 // Said again before it was done: counted on its row, not done twice.
 let times=new Map();
 let adding=Promise.resolve();
-async function submit(task,done=[]){
+// maybe: heard by the microphone and not plainly a request; the planner decides.
+async function submit(task,done=[],maybe=false){
  task=task.trim();
  if(!task)return;
  if(busy){
@@ -80,7 +81,7 @@ async function submit(task,done=[]){
     // One task is just ending or the next is just starting.
     await new Promise(r=>setTimeout(r,80));
    }
-   if(!stopped)submit(task);
+   if(!stopped)submit(task,[],maybe);
   };
   // One after another, so they arrive in the order they were said.
   adding=adding.then(add);
@@ -111,8 +112,8 @@ async function submit(task,done=[]){
  };
  try{
   await waitReady();
-  await invoke("run",{task,done,updates});
-  ok=true;message(said||last);if(said)asked=performance.now();
+  await invoke("run",{task,done,maybe,updates});
+  ok=true;message(maybe&&rows.at(-1)?.s==="ignored"?"":said||last);if(said)asked=performance.now();
  }catch(err){message(String(err))}
  finally{
   rest=await invoke("leftover").catch(()=>[]);
@@ -194,7 +195,6 @@ window.spoken=async text=>{
 };
 
 // SkyAgent's own microphone (mic.js); what runs is decided in speech.js.
-const trim=()=>{rows=rows.slice(-6);draw()};
 const speechIn=new Speech({
  hear:(text,site)=>hear(text,searchable,site),
  busy:()=>busy,
@@ -211,10 +211,9 @@ const speechIn=new Speech({
   if(!busy)draw();
   return r.s==="done";
  },
- run:(text,done)=>submit(text,done),
+ run:(text,done,maybe)=>submit(text,done,maybe),
  stop:()=>{if(busy)$("stop").onclick();else{rows=[];draw()}},
  note:(what,text)=>{invoke("log_heard",{line:what+": "+text}).catch(()=>{})},
- ignore:text=>{speechIn.h.note("not a request",text);rows=rows.filter(r=>r.s!=="ignored");rows.push({t:text,s:"ignored"});trim()},
 });
 window.heard=m=>{
  if(m.type==="interim"){hearing=m.text;speechIn.interim(m.text);draw()}

@@ -302,3 +302,17 @@ def test_the_same_step_is_sent_back_once_then_the_user_decides(monkeypatch):
         return first, asked, second, s.request.await_count
 
     assert asyncio.run(run()) == (False, 0, True, 1)
+
+
+def test_an_overheard_sentence_is_done_or_dropped_by_the_planner(monkeypatch):
+    raw = SessionBrain.raw
+
+    async def overheard(self, lines):
+        self.phrases = Phrases("trời đẹp quá", (), True)
+        return await raw(self, lines)
+
+    monkeypatch.setattr(SessionBrain, "raw", overheard)
+    b, pc, _ = scenario(monkeypatch, ['skip 1 "not for me"', "press tab"], {})
+    assert pc.ran == [] and b.not_for_me and b._done_summary and b.phrases.rows()[0]["s"] == "ignored"
+    b, pc, _ = scenario(monkeypatch, ["press tab"], {})
+    assert pc.ran == ["press tab"] and not b.not_for_me

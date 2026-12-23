@@ -24,7 +24,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
-from .phrases import Phrases, adds, is_correction
+from .phrases import Phrases, adds, is_correction, overheard
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -512,6 +512,8 @@ class Brain:
         self.phrases = Phrases()  # what the user said, one by one
         self.early_phrases: list[str] = []  # said before the first plan
         self.done_phrases: list[str] = []  # done by the bar before the task began
+        self.maybe = False  # the task was overheard: perhaps not a request
+        self.not_for_me = False  # and the planner said it was not
         self._asked_at = 0
         self._last_dispatch_t: float | None = None
         self._own_interrupt = False  # the last interrupt was a changed plan or a refused line
@@ -2519,7 +2521,9 @@ class Brain:
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
-        self.phrases = Phrases(task, self.done_phrases)
+        self.phrases = Phrases(task, self.done_phrases, self.maybe)
+        if self.maybe:
+            self.feedback.append(overheard(task, len(self.phrases.items)))
         for text in self.early_phrases:
             self.phrases.add(text)
         self.phrases_changed()

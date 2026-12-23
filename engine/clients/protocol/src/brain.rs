@@ -94,6 +94,9 @@ pub struct InputTextAppend {
     /// What the client already did while the user was still speaking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<Vec<String>>,
+    /// Heard by an open microphone: maybe not a request at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maybe: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

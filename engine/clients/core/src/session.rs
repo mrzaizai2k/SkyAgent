@@ -342,17 +342,21 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
-        self.send_text_after(text, &[])
+        self.send_text_after(text, &[], false)
     }
 
     /// A new task that goes on from what was `done` while it was being said.
-    pub fn send_text_after(&mut self, text: &str, done: &[String]) -> Result<(), String> {
+    /// `maybe`: overheard, so the brain decides whether it was a request.
+    pub fn send_text_after(&mut self, text: &str, done: &[String], maybe: bool) -> Result<(), String> {
         if self.screen_drive() {
             self.b.ax.remember_apps(true);
         }
         let mut data = json!({ "text": text });
         if !done.is_empty() {
             data["done"] = json!(done);
+        }
+        if maybe {
+            data["maybe"] = json!(true);
         }
         self.send(ev::INPUT_TEXT_APPEND, &data)
     }

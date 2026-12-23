@@ -632,7 +632,12 @@ class Steering:
             self.plans = 0 if cmd.verb == "part" else self.plans
             self._lost_text = ""  # it belonged to the part before
             self.phrases_changed()
-            return self._steered(cmd, timing, "ok")
+            self._steered(cmd, timing, "ok")
+            if self.phrases.items[n - 1].maybe and cmd.verb == "skip" and not self.phrases.waiting():
+                # Overheard, and nothing else was said: over, and no later line runs.
+                self.not_for_me = self.phrases.items[n - 1].state == "ignored"
+                self._done_summary, self._refused_turn = "Not for me", True
+            return
         self._steered(cmd, timing, "no: " + why)
         self._end_plan("plan changed")
         self._log_check(f"{cmd.raw} refused: {why}")

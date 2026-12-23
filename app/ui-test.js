@@ -42,7 +42,7 @@ async function talk(steps,{busy=false,starts=false,recent=false,asked=false,fail
  const log=[];let clock=0,timer=null;
  const x=new Speech({hear:(t,site)=>hear(t,S,site),busy:()=>busy,asked:()=>asked,recent:()=>recent,from:t=>hear.from(t,S),nice:hear.nice,
   open:async c=>{log.push(c.kind==="open"?"open "+c.name:`search ${c.q}@${c.site}`);return !fails.includes(c.name)},
-  run:(t,done)=>{if(starts)busy=true;log.push("run "+t+(done.length?" | done: "+done.join(", "):""))},later:(fn)=>{timer=fn;return()=>{timer=null}},stop:()=>log.push("STOP"),ignore:t=>log.push("ignored "+t)},()=>clock+=100);
+  run:(t,done,maybe)=>{if(starts)busy=true;log.push((maybe?"maybe ":"run ")+t+(done.length?" | done: "+done.join(", "):""))},later:(fn)=>{timer=fn;return()=>{timer=null}},stop:()=>log.push("STOP")},()=>clock+=100);
  for(const s of steps){if(s==="..."){timer?.();await x.chain;continue}s[0]==="~"?x.interim(s.slice(1)):x.final(s);await x.chain}
  return log;
 }
@@ -54,7 +54,8 @@ await t(["~open Zalo","~open Zalo and","~open Zalo and nhắn cho","Open Zalo an
 await t(["Open YouTube.","Then search for lofi"],["open YouTube","search lofi@youtube"]);
 await t(["~close Teams and open","~close Teams and open Zalo","~close Teams and open Zalo now"],["run close Teams","open Zalo"]);
 await t(["Close Teams and open Zalo"],["run Close Teams, then open Zalo"]);
-await t(["I think we should open Facebook later","Hôm nay trời đẹp quá"],["ignored I think we should open Facebook later","ignored Hôm nay trời đẹp quá"]);
+await t(["I think we should open Facebook later","Hôm nay trời đẹp quá"],["maybe I think we should open Facebook later","maybe Hôm nay trời đẹp quá"]);
+await t(["Okay, brighten the screen for me."],["maybe Okay, brighten the screen for me."]);
 await t(["a presentation"],["run a presentation"],{asked:true});
 await t(["no no, make it smaller","khoan đã, thứ sáu","trời đẹp quá","stop the music"],["run no no, make it smaller","run khoan đã, thứ sáu","run trời đẹp quá","run stop the music"],{busy:true});
 for(const w of ["Stop.","stop stop","Dừng lại!","OK, dừng lại đi","Hủy"])await t([w],["STOP"],{busy:true});
@@ -71,10 +72,10 @@ await t(["Good."],["run Good"],{asked:true});
 await t(["Okay, that's not a big deal. Remove my Facebook and VNExpress tabs on Edge."],["run Remove my Facebook and VNExpress tabs on Edge"]);
 await t(["Thank you. Now close all the Facebook and VNExpress tab on Edge."],["run close all the Facebook and VNExpress tab on Edge"]);
 await t(["Cool. Now remove that Notepad."],["run remove that Notepad"]);
-await t(["He was late. The weather was bad."],["ignored He was late. The weather was bad."]);
+await t(["He was late. The weather was bad."],["maybe He was late. The weather was bad."]);
 // Right after a task, "and ..." goes on with it.
 await t(["And comment that her song her song is the best."],["run comment that her song her song is the best"]);
-await t(["And the second one too"],["ignored And the second one too"]);
+await t(["And the second one too"],["maybe And the second one too"]);
 await t(["And the second one too"],["run the second one too"],{recent:true});
 // A name heard in pieces.
 await t(["~open YouTube and","~open YouTube and","Open Ash."],["open YouTube","open Ash"],{fails:["Ash"]});
@@ -97,7 +98,7 @@ await t(["No, I mean type my phone number."],["run No, I mean type my phone numb
 await t(["Okay, I want a duplicate of it."],["run I want a duplicate of it"]);
 await t(["ý tôi là gõ số khác"],["run ý tôi là gõ số khác"]);
 await t(["tôi muốn mở Zalo"],["open Zalo"]);
-await t(["you should see this","tôi thấy cũng được"],["ignored you should see this","ignored tôi thấy cũng được"]);
+await t(["you should see this","tôi thấy cũng được"],["maybe you should see this","maybe tôi thấy cũng được"]);
 // Not finished yet: it waits for the rest, or a moment.
 await t(["Nhắn mọi người là tôi sẽ sắp lịch vào","thứ sáu tuần sau"],["run Nhắn mọi người là tôi sẽ sắp lịch vào thứ sáu tuần sau"]);
 await t(["Type a letter for..."],[]);
