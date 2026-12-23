@@ -151,9 +151,11 @@ def test_a_reader_that_cannot_start_is_no_answer(monkeypatch):
 @pytest.mark.parametrize("line, reason, asks", [
     ("press return", "the focused element is field \"Aa\", where Return may send", False),
     ("press ctrl+v", "risk 1.00 >= 0.6", False),
-    ("click 5 5", 'target is button "Delete"', True),
+    ("click 5 5", 'target is button "Delete"', False),
     ("click 5 5", 'target is button "Thanh toán"', True),
-    ("press delete", "deletes: delete", True),
+    ("press delete", "deletes: delete", False),
+    ('type "rm -rf x"', "deletes: typed line", True),
+    ("click 5 5", 'target is button "Uninstall"', True),
     ("click 5 5", 'target is row "He said delete the old one please now"', False),
 ])
 def test_only_serious_steps_still_ask(monkeypatch, line, reason, asks):
@@ -172,13 +174,13 @@ def test_only_serious_steps_still_ask(monkeypatch, line, reason, asks):
     assert (bool(asked), ok) == (asks, not asks)
 
 
-def test_a_tap_on_delete_asks_even_without_a_known_target(monkeypatch):
+def test_a_tap_on_pay_asks_even_without_a_known_target(monkeypatch):
     monkeypatch.setenv("SKYAGENT_SAFETY", "0")
     s = SimpleNamespace(label=AsyncMock(), telemetry=None, cmd_id="c", request=AsyncMock(return_value=False))
     gate = WireGate.__new__(WireGate)
     gate.s, gate.held, gate.judge_provider = s, set(), None
     cmd = parse_line("click 5 5", width=100, height=100)
-    cmd.source = 'tap "Delete"'
+    cmd.source = 'tap "Pay now"'
     assert not asyncio.run(gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6")))
     s.request.assert_awaited_once()
     cmd.source = 'tap "Nhóm chat: Tào Lao Bạn đã xóa một tin nhắn 54 phút trước"'
@@ -216,7 +218,7 @@ def test_a_fast_yes_is_graded_without_holding_up_the_task(monkeypatch, fast, tmp
 
 
 NAMES = [
-    ("Thu hồi tin nhắn", True), ("Gỡ", True), ("Delete", True), ("Thanh toán", True), ("Gửi", False),
+    ("Thu hồi tin nhắn", False), ("Gỡ", False), ("Delete", False), ("Uninstall", True), ("Thanh toán", True), ("Gửi", False),
     ("Nhóm chat: Tào Lao Bạn đã xóa một tin nhắn 54 phút trước", False),
 ]
 
@@ -224,8 +226,7 @@ NAMES = [
 @pytest.mark.parametrize("name, asks", NAMES)
 @pytest.mark.parametrize("line", ["press #1", "click 15 15", "dexter"])
 def test_the_name_of_what_is_pressed_decides(monkeypatch, name, asks, line):
-    """`press #136 (menuitem "Thu hồi tin nhắn")` ran without asking: its
-    reason was only a risk score."""
+    """Paying and uninstalling ask; deleting is left to the app's own question."""
     monkeypatch.setenv("SKYAGENT_SAFETY", "0")
     table = parse_table(dict(table="t", frame_seq=1, frame=[100, 100], elements=[
         dict(n=1, role="menuitem", title=name, x=10, y=10, w=20, h=20)]))

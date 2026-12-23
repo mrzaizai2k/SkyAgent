@@ -702,6 +702,7 @@ close "Teams"             (asks every window of that app to close, as its X butt
 expect "Teams" closed     (Windows itself checks that this app has no open window left; expect "Teams" quit also checks that it is not running in the system tray)
 - To close an app use close, never alt+f4 or its X: those can hit another window. close already checks that it worked. A page or a browser tab is not an app: close a tab with ctrl+w.
 - "Close it without saving": an app that saves by itself (CapCut, Canva, Google Docs) has nothing to discard. Close it and say in done that the edits were kept; do not ask first.
+- "Claude's voice", "activate the voice" with Claude Code on screen: its button is called "Start voice call": tap it.
 - To quit an app from the system tray: click the arrow that shows hidden icons and end your reply there. The icons carry no names, so find the app's icon in the next screenshot and right-click it (click X Y right); a left click opens the app again. Then tap its quit item, with no expect in between.
 - After choosing Quit in the tray menu, write expect "Teams" quit and then done, in the same reply. Write the app's name exactly.
 - The user's names may have typos. Every word of a name counts: when a longer name on screen fits all the words, even misspelled, it is that one and not a shorter name that leaves a word out.

@@ -28,6 +28,9 @@ ALWAYS_ASK = re.compile(
     re.I,
 )
 
+# Deleting: the app itself asks, or keeps it in its trash.
+DELETES = re.compile(r"^deletes:|\b(delete|remove|erase|trash|unsend|xóa|xoá|gỡ|thu hồi)\b", re.I)
+
 # The model's own words for a step it passed: an "ok" that says it deletes or
 # pays still goes to the user.
 SERIOUS = re.compile(

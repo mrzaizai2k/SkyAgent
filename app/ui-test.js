@@ -26,6 +26,8 @@ is("open long folder in D",["open long folder in D"]);
 is("don't open Facebook",["don't open Facebook"]);
 is("đừng mở Facebook",["đừng mở Facebook"]);
 is("hello",[]);is("",[]);
+for(const t of ["Activate the voice.","kích hoạt giọng nói","Okay, start the voice call","mute it"])assert(hear(t,S)[0].verb,t);
+for(const t of ["The voice is nice","I am activating"])assert(!hear(t,S)[0].verb,t);
 is("Mở Facebook rồi search Hà Nội.",["open:Facebook!","search:Hà Nội@facebook"]);
 for(const [a,b] of [["send the comment","just send the comments."],["send the comment","Okay, can you send the comment?"],["open the first chat","Okay, open first chat."],["gửi tin này","rồi gửi tin này đi"]])assert(hear.same(a,b),a+" = "+b);
 for(const [a,b] of [["scroll down","scroll down"],["zoom in","zoom in"],["make it bigger","make it bigger"],["open new tab","open new tab"],["undo","undo"],["send hi to Mai","send hi to Lan"],["open Facebook","close Facebook"],["send the comment","send the comment to Mai"],["okay","ok"]])assert(!hear.same(a,b),a+" / "+b);

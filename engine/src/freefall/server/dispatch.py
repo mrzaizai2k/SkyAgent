@@ -23,7 +23,7 @@ from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, Verdict
-from ..safety.judge import ALWAYS_ASK, judge
+from ..safety.judge import ALWAYS_ASK, DELETES, judge
 from ..tasks.routines import Recording
 from ..tasklog import TaskLog
 from . import fastcheck
@@ -318,15 +318,19 @@ class WireGate(SafetyGate):
         return judged
 
     def serious(self, cmd, verdict) -> bool:
-        """It deletes, pays or the like: by the gate's rule, or by the name of
-        what is pressed. A long name is content (a chat whose row says that a
-        message was deleted), not a Delete button."""
+        """It pays, uninstalls or the like: by the gate's rule, or by the name
+        of what is pressed. A long name is content, not a button. A Delete
+        button is left to the app, which asks itself; a typed command is not."""
         if CONTENT_TARGET.match(verdict.reason.removeprefix("target is ")):
             return False
-        if ALWAYS_ASK.search(verdict.reason):
-            return True
         if cmd.verb in ("type", "el_type", "open", "say", "note"):
-            return False
+            return bool(ALWAYS_ASK.search(verdict.reason))
+
+        def asks(text):
+            return bool(ALWAYS_ASK.search(DELETES.sub("", text)))
+
+        if asks(verdict.reason):
+            return True
         names = re.findall(r'"([^"]*)"', f"{getattr(cmd, 'source', None) or ''} {describe_command(cmd)}")
         table = getattr(getattr(self.s, "elements", None), "latest", None)
         if cmd.verb in ("click", "double") and table is not None:
@@ -338,13 +342,11 @@ class WireGate(SafetyGate):
             if hits:  # the smallest: Cancel in a box called "Delete message?" is Cancel
                 names.append(element_name(min(hits, key=lambda el: el["w"] * el["h"])))
         # What Dexter was asked to click ("Click the Delete button in the menu").
-        return any(len(n.split()) <= 6 and ALWAYS_ASK.search(n) for n in names) or bool(
-            ALWAYS_ASK.search(cmd.args.get("asked_for") or "")
-        )
+        return any(len(n.split()) <= 6 and asks(n) for n in names) or asks(cmd.args.get("asked_for") or "")
 
     async def ask(self, cmd, verdict):
         s = self.s
-        # Test version: no look by the model. What deletes, pays and the like
+        # Test version: no look by the model. What pays, uninstalls and the like
         # goes straight to the user.
         if fastcheck.safety_off() and not self.serious(cmd, verdict):
             if telemetry := getattr(s, "telemetry", None):
