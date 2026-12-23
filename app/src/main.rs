@@ -392,6 +392,11 @@ fn run_task(
             let name = names.remove(&result.cmd_id).unwrap_or_default();
             if let Some(error) = &result.error {
                 why = format!("{name}: {error}");
+                if error == "stale_target"
+                    && let Ok(reason) = win::open::WHY_STALE.lock()
+                {
+                    keep_line(&format!("click refused: {reason}"));
+                }
             }
             notify(format!(
                 "{:.3}|{} {}",
@@ -798,6 +803,25 @@ fn probing() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SKYAGENT_PROBE").is_some()
 }
 
+/// What the microphone heard and was not a request, what started early, and why
+/// a click was refused. Stays on this PC; only the newest lines are kept.
+fn keep_line(line: &str) {
+    let Ok(path) = data_dir().map(|d| d.join("heard.log")) else { return };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    let cut = lines.len().saturating_sub(299);
+    lines.drain(..cut);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let new = format!("{secs} {}", line.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
+    lines.push(&new);
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+}
+
+#[tauri::command]
+fn log_heard(line: &str) {
+    keep_line(line);
+}
+
 /// One line in the probe's log. Never the words that were said.
 #[tauri::command]
 fn note(line: &str) {
@@ -946,7 +970,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            run, preload, hear, searchable, note, mic_on, mic_state, typing, leftover, stop, add, readiness, expand, hide, drag
+            run, preload, hear, searchable, note, log_heard, mic_on, mic_state, typing, leftover, stop, add, readiness, expand, hide, drag
         ])
         // Closing hides the bar and keeps it warm; Quit is in the tray menu.
         .on_window_event(|window, event| {

@@ -21,7 +21,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, Verdict
 from ..safety.judge import ALWAYS_ASK, judge
 from ..tasks.routines import Recording
 from ..tasklog import TaskLog
@@ -648,6 +648,7 @@ def client_to_session(at, frame):
 class SessionBrain(Steering, Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _lost_text = ""  # planned typing that never ran
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -792,6 +793,32 @@ class SessionBrain(Steering, Brain):
         if not await self.ring.wait_for(lambda f: f.seq > frame.seq, 5):
             self.killswitch.trigger("no fresh frame")
 
+    async def _finalize(self, cmd, assessed):
+        """What sends, deletes or posts waits until the planner has read
+        everything the user said: the last words may change it."""
+        risky = assessed.action == "confirm" and not self._releasing
+        if risky and self._unread:
+            return self._read_first(cmd)
+        verdict = await super()._finalize(cmd, assessed)
+        if risky and self._unread and verdict.action != "deny":
+            return self._read_first(cmd)
+        return verdict
+
+    def _read_first(self, cmd):
+        self._log("check", text=f"{cmd.raw} waits: the user said more, the planner reads it first")
+        self.feedback.append(
+            f"{cmd.raw} did NOT run yet: the user said more meanwhile. Read all parts, then go on: "
+            "do it now if it is still right, or change it first."
+        )
+        self._message_interrupt = True
+        self.interrupt("message")  # the line is skipped, not refused
+        return Verdict("allow", "waits for the planner")
+
+    def _not_run(self, cmd):
+        super()._not_run(cmd)
+        if cmd.verb in ("type", "el_type"):
+            self._lost_text = cmd.args["text"]
+
     def _finish_timing(self, timing):
         super()._finish_timing(timing)
         if not isinstance(self.telemetry, TaskLog):
@@ -842,6 +869,20 @@ class SessionBrain(Steering, Brain):
             self.feedback.append(
                 "done was not accepted: you acted after that screenshot was taken. Look at this new one. "
                 "If the result is visible in the right place, reply with done alone; otherwise continue."
+            )
+            return
+        if cmd.verb == "done" and self.steering and (lost := self._lost_text) and not self._stopping():
+            # Said once: the planner looks again and types it, or finds it there.
+            self._lost_text = ""
+            self._not_run(cmd)
+            if assessment:
+                assessment.cancel()
+            timing.extra["verdict"], timing.extra["skipped"] = "allow", "not accepted yet"
+            self._finish_timing(timing)
+            self._log("check", text="done refused: the text of this task was never typed")
+            self.feedback.append(
+                f"done was not accepted: your line that types {lost[:80]!r} never ran. Look for that text on the "
+                "screen now. Type it if it is still needed and not there; reply with done only if it is there or no longer needed."
             )
             return
         if self.steering and cmd.verb == "el_type" and is_search_box(cmd.args["element"]):
@@ -965,6 +1006,8 @@ class SessionBrain(Steering, Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            if cmd.verb in ("type", "el_type"):
+                self._lost_text = ""
             self.note_ran(cmd)
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
@@ -1036,6 +1079,7 @@ class SessionBrain(Steering, Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        self._unread = False  # this plan reads all that was said
         self._unchecked = False  # this plan is made from a new look at the screen
         self._before = self._seen = None
         result = await super()._turn(turn)

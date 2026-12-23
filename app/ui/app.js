@@ -203,12 +203,13 @@ const speechIn=new Speech({
  },
  run:(text,done)=>submit(text,done),
  stop:()=>{if(busy)$("stop").onclick();else{rows=[];draw()}},
- ignore:text=>{rows=rows.filter(r=>r.s!=="ignored");rows.push({t:text,s:"ignored"});trim()},
+ note:(what,text)=>{invoke("log_heard",{line:what+": "+text}).catch(()=>{})},
+ ignore:text=>{speechIn.h.note("not a request",text);rows=rows.filter(r=>r.s!=="ignored");rows.push({t:text,s:"ignored"});trim()},
 });
 window.heard=m=>{
  if(m.type==="interim"){hearing=m.text;speechIn.interim(m.text);draw()}
  else if(m.type==="final"){hearing=null;speechIn.final(m.text);draw()}
- else if(m.type==="quiet"||m.type==="off"){hearing=null;speechIn.fresh();draw()}
+ else if(m.type==="quiet"||m.type==="off"){hearing=null;speechIn.quiet();draw()}
  else if(m.type==="problem")message(m.text);
 };
 

@@ -894,3 +894,25 @@ mod tests {
         assert!(pick(&apps().unwrap(), "Notepad").is_some());
     }
 }
+
+/// Why the last step was refused as `stale_target`: kinds of windows and
+/// sizes only, never a title. For SkyAgent's own log.
+pub static WHY_STALE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub(super) fn note_stale(
+    want: freefall_client_core::backend::Foreground,
+    now: Option<freefall_client_core::backend::Foreground>,
+    top: windows::Win32::Foundation::HWND,
+) {
+    let why = match now {
+        None => "no app has the keyboard".to_string(),
+        Some(n) if n.window != want.window => {
+            format!("in front: {} instead of {}", probe::window_class(n.window), probe::window_class(want.window))
+        }
+        Some(n) if n.bounds != want.bounds => format!("the window moved: {:?} to {:?}", want.bounds, n.bounds),
+        Some(_) => format!("covered by {}", probe::class_name(top)),
+    };
+    if let Ok(mut w) = WHY_STALE.lock() {
+        *w = why;
+    }
+}

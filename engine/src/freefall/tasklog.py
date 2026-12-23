@@ -83,7 +83,7 @@ class TaskLog:
                 self._checks[1] += 1
             self.line(f"CHECK  {text}")
         elif type_ == "message":
-            self.line(f"SAID   part {f['part']}: {f['text']}")
+            self.line(f"SAID   part {f['part']}: {f['text']}  ({f.get('how', '')})")
         elif type_ == "task_start":
             if f.get("instant"):
                 self.line(f"INSTANT {f['instant']} (no AI)")

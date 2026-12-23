@@ -31,12 +31,12 @@ console.log("hear.js ok");
 
 const Speech=require("./ui/speech.js");
 // Each step: "~words" is a live result, anything else is a finished sentence.
-async function talk(steps,{busy=false,asked=false,fails=[]}={}){
- const log=[];let clock=0;
+async function talk(steps,{busy=false,starts=false,asked=false,fails=[]}={}){
+ const log=[];let clock=0,timer=null;
  const x=new Speech({hear:(t,site)=>hear(t,S,site),busy:()=>busy,asked:()=>asked,
   open:async c=>{log.push(c.kind==="open"?"open "+c.name:`search ${c.q}@${c.site}`);return !fails.includes(c.name)},
-  run:(t,done)=>log.push("run "+t+(done.length?" | done: "+done.join(", "):"")),stop:()=>log.push("STOP"),ignore:t=>log.push("ignored "+t)},()=>clock+=100);
- for(const s of steps){s[0]==="~"?x.interim(s.slice(1)):x.final(s);await x.chain}
+  run:(t,done)=>{if(starts)busy=true;log.push("run "+t+(done.length?" | done: "+done.join(", "):""))},later:(fn)=>{timer=fn;return()=>{timer=null}},stop:()=>log.push("STOP"),ignore:t=>log.push("ignored "+t)},()=>clock+=100);
+ for(const s of steps){if(s==="..."){timer?.();await x.chain;continue}s[0]==="~"?x.interim(s.slice(1)):x.final(s);await x.chain}
  return log;
 }
 (async()=>{
@@ -45,14 +45,44 @@ await t(["~Mà","~Mà Facebook","~Mở Facebook rồi","~Mở Facebook rồi sea
 await t(["~open Zalo","~open Zalora"],[]);
 await t(["~open Zalo","~open Zalo and","~open Zalo and nhắn cho","Open Zalo and nhắn cho Ngân."],["open Zalo","run nhắn cho Ngân | done: open Zalo"]);
 await t(["Open YouTube.","Then search for lofi"],["open YouTube","search lofi@youtube"]);
-await t(["~close Teams and open","~close Teams and open Zalo","~close Teams and open Zalo now"],[]);
+await t(["~close Teams and open","~close Teams and open Zalo","~close Teams and open Zalo now"],["run close Teams","open Zalo"]);
 await t(["Close Teams and open Zalo"],["run Close Teams, then open Zalo"]);
 await t(["I think we should open Facebook later","Hôm nay trời đẹp quá"],["ignored I think we should open Facebook later","ignored Hôm nay trời đẹp quá"]);
 await t(["a presentation"],["run a presentation"],{asked:true});
-await t(["no no, make it smaller","khoan đã, thứ sáu","trời đẹp quá","stop the music"],["run no no, make it smaller","run khoan đã, thứ sáu","ignored trời đẹp quá","run stop the music"],{busy:true});
+await t(["no no, make it smaller","khoan đã, thứ sáu","trời đẹp quá","stop the music"],["run no no, make it smaller","run khoan đã, thứ sáu","run trời đẹp quá","run stop the music"],{busy:true});
 for(const w of ["Stop.","stop stop","Dừng lại!","OK, dừng lại đi","Hủy"])await t([w],["STOP"],{busy:true});
 await t(["open Quarterly thing"],["open Quarterly thing","run open Quarterly thing"],{fails:["Quarterly thing"]});
 await t(["open Facebook, no wait, open YouTube"],["open YouTube"]);
 await t(["send hi to Mai, no wait, Ngan"],["run send hi to Mai, no wait, Ngan"]);
+// Said while a task runs: always the planner's decision.
+const B={busy:true};
+for(const w of ["Okay, I want a duplicate of it and then make the second one smaller.","No, I mean you should type my phone number.","And type hello for me."])await t([w],["run "+w],B);
+await t(["ok.","uh"],[],B);
+// Each part starts when the next one begins; the rest follows in order.
+const S1={starts:true};
+await t(["~open a blank page, then add","~open a blank page, then add a duck","Open a blank page, then add a duck image into that blank page."],["run open a blank page","run add a duck image into that blank page"],S1);
+await t(["~open the Notepad on this machine and type","~open the Notepad on this machine and type hello","open the Notepad on this machine and type hello for me"],["run open the Notepad on this machine","run type hello"],S1);
+await t(["~open Zalo and open","~open Zalo and open Notepad and type","~open Zalo and open Notepad and type hi","Open Zalo and open Notepad and type hi."],["open Zalo","open Notepad","run type hi | done: open Zalo, open Notepad"],S1);
+await t(["~make it bigger and then add","~make it bigger and then add a cat","make it bigger and then add a cat"],["run make it bigger","run add a cat"],B);
+await t(["~I want a duplicate of it and then make","~I want a duplicate of it and then make the","I want a duplicate of it and then make the second one smaller"],["run I want a duplicate of it","run make the second one smaller"],S1);
+await t(["~tạo trang mới rồi thêm","~tạo trang mới rồi thêm hình","Tạo trang mới rồi thêm hình con vịt."],["run tạo trang mới","run thêm hình con vịt"],S1);
+// Sending waits for the whole sentence, and so does what may be a correction.
+await t(["~send hi to Mai and then open","~send hi to Mai and then open Zalo"],[],S1);
+await t(["~no, type bye and then close","~no, type bye and then close it"],[],B);
+// Heard differently at the end.
+await t(["~add a dark image and then zoom","~add a dark image and then zoom in","Add a duck image and then zoom in."],["run add a dark image","run no, I mean Add a duck image, then zoom in"],S1);
+// Not running.
+await t(["No, I mean type my phone number."],["run No, I mean type my phone number."]);
+await t(["Okay, I want a duplicate of it."],["run I want a duplicate of it"]);
+await t(["ý tôi là gõ số khác"],["run ý tôi là gõ số khác"]);
+await t(["tôi muốn mở Zalo"],["open Zalo"]);
+await t(["you should see this","tôi thấy cũng được"],["ignored you should see this","ignored tôi thấy cũng được"]);
+// Not finished yet: it waits for the rest, or a moment.
+await t(["Nhắn mọi người là tôi sẽ sắp lịch vào","thứ sáu tuần sau"],["run Nhắn mọi người là tôi sẽ sắp lịch vào thứ sáu tuần sau"]);
+await t(["Type a letter for..."],[]);
+await t(["Type a letter for...","..."],["run Type a letter for"]);
+await t(["Type a letter for","stop"],["STOP"]);
+await t(["open Quarterly thing"],["open Quarterly thing","run open Quarterly thing"],{fails:["Quarterly thing"]});
+await t(["~open Foo bar and type","~open Foo bar and type hi and then zoom","~open Foo bar and type hi and then zoom in","open Foo bar and type hi and then zoom in"],["open Foo bar","run open Foo bar, then type hi","run zoom in"],{fails:["Foo bar"],starts:true});
 console.log("speech.js ok");
 })().catch(e=>{console.error(e.message,e.actual);process.exit(1)});

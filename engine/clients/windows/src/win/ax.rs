@@ -392,7 +392,13 @@ impl Accessibility for WinAx {
             };
             super::input::step_aside(point);
             let hit = WindowFromPoint(point);
-            GetAncestor(hit, GA_ROOT).0 as isize == f.window && foreground() == Some(f)
+            let top = GetAncestor(hit, GA_ROOT);
+            let now = foreground();
+            let clear = top.0 as isize == f.window && now == Some(f);
+            if !clear {
+                super::open::note_stale(f, now, top);
+            }
+            clear
         }
     }
     fn request_tree(

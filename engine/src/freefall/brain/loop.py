@@ -24,7 +24,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
-from .phrases import Phrases, is_correction
+from .phrases import Phrases, adds, is_correction
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -528,6 +528,7 @@ class Brain:
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
+        self._unread = False  # said after the running plan was asked for
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
         # strokes started, move points in the stroke held now, and whether a
@@ -604,17 +605,27 @@ class Brain:
 
     def add_message(self, text: str) -> None:
         """The user said more while the task runs. It waits for what was said
-        before it; a correction stops the running steps for a new plan."""
+        before it; a correction, or words that may be one, stop the running
+        steps for a new plan, which says what the words were."""
         text = " ".join(text.split())[:500]
         if not text:
             return
-        n = self.phrases.add(text)
+        self.phrases.add(text)
         self.phrases_changed()
-        self._log("message", part=n, text=text)
-        if is_correction(text):
+        n = len(self.phrases.items)
+        self._unread = True
+        # Once somebody else was heard talking, unclear words no longer stop the
+        # work each time; the next plan still reads them.
+        others = any(p.state == "ignored" for p in self.phrases.items) and not is_correction(text)
+        replan = not adds(text) and not others
+        self._log("message", part=n, text=text, how="plans again" if replan else "waits its turn")
+        if replan:
             self.feedback.append(
-                f"The user just said part {n}: {text!r}. If it corrects or cancels a part that is not done yet, "
-                f'write skip for that part first. If what it corrects is already done, it is simply the next thing to do. '
+                f"Part {n} was just said: {text!r}. Decide what it is. If it only adds something, finish the part you "
+                f"were doing, then do part {n}. If it corrects or cancels a part that is not done yet, write skip for that "
+                f'part ("replaced by {n}") first. If what it corrects is already done, change that result: select the old '
+                "text and type the new over it, never after it; a message already sent stays, ask the user. If it was "
+                f'clearly said to somebody else, write skip {n} "not for me" and go on. '
                 "Look at the current screen and continue from there."
             )
             self._message_interrupt = True

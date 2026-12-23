@@ -421,7 +421,10 @@ impl WinInput {
                     };
                     let mut pt = POINT::default();
                     let cursor = unsafe { GetCursorPos(&mut pt) }.is_ok().then_some(pt);
-                    if super::ax::keyboard_window() != Some(f) || batch_hits(records, screen, cursor, covered) {
+                    let now = super::ax::keyboard_window();
+                    if now != Some(f) || batch_hits(records, screen, cursor, covered) {
+                        let top = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+                        super::open::note_stale(f, now, top);
                         stale = true;
                         return 0;
                     }

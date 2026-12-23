@@ -8,6 +8,7 @@ import test_steer
 from freefall import instant
 from freefall.brain.loop import Brain
 from freefall.brain.phrases import Phrases, is_correction
+from freefall.clock import ActionTiming
 from freefall.commands import Command, parse_line
 from freefall.safety.gate import SafetyGate, asked_to_close
 from freefall.server.dispatch import SessionBrain, recoverable
@@ -145,3 +146,79 @@ def test_what_the_bar_did_while_the_user_spoke_is_not_done_again():
     assert "part 1 [done]: open Facebook" in p.prompt() and "part 2 [DOING NOW]: search for Hanoi" in p.prompt()
     assert p.waiting() == [] and p.start(1) == "part 1 is already done"
     assert Phrases("open Facebook").prompt() == "open Facebook"
+
+
+def test_what_only_adds_waits_and_what_may_change_things_is_decided_first():
+    from freefall.brain.phrases import adds
+
+    for more in ("And type hello for me.", "rồi thêm hình con vịt", "Okay, now zoom in", "and then I want you to open Zalo", "make the second one smaller"):
+        assert adds(more), more
+    for maybe in ("No, I mean you should type my phone number.", "Okay, I want a duplicate of it", "type bye instead", "ý tôi là gõ số khác",
+                  "gõ goodbye thay vì hello", "trời đẹp quá"):
+        assert not adds(maybe), maybe
+
+
+def with_message(monkeypatch, text, lines, **kw):
+    """The user says `text` after the plan was asked for and before it runs."""
+    raw = SessionBrain.raw
+
+    async def said(self, lines):
+        self.phrases = Phrases("open canva")
+        self.add_message(text)
+        self.interrupted.clear()
+        self._message_interrupt = False
+        return await raw(self, lines)
+
+    monkeypatch.setattr(SessionBrain, "raw", said)
+    return scenario(monkeypatch, lines, {}, **kw)
+
+
+def test_the_planner_can_say_words_were_not_for_it(monkeypatch):
+    b, pc, _ = with_message(monkeypatch, "trời đẹp quá", ['skip 2 "not for me"', "press tab"])
+    assert pc.ran == ["press tab"] and b.phrases.rows()[1]["s"] == "ignored" and not b.phrases.waiting()
+    b.phrases.add("trời đẹp quá")  # clicked in the bar
+    assert b.phrases.skip(2, "not for me") and b.phrases.waiting() == [2]
+    assert Phrases("open canva").skip(1, "not for me")
+
+
+def test_other_voices_do_not_stop_the_work_again_and_again(monkeypatch):
+    monkeypatch.setattr(SessionBrain, "phrases_changed", Brain.phrases_changed)
+    b, _, _ = scenario(monkeypatch, ["press tab"], {})
+    b.interrupted.clear()
+    b.phrases = Phrases("open canva")
+    b.add_message("trời đẹp quá")
+    assert b.interrupted.is_set() and b.phrases.skip(2, "not for me") is None
+    b.interrupted.clear()
+    b.add_message("ăn cơm chưa")
+    assert not b.interrupted.is_set()
+    b.add_message("no, I mean the other one")
+    assert b.interrupted.is_set()
+
+
+def test_nothing_is_sent_before_the_last_words_were_read(monkeypatch):
+    # Return with nothing known about the focus is a step the gate asks about.
+    b, pc, _ = with_message(monkeypatch, "and then open Zalo", ["press return", "press tab"])
+    assert pc.ran == [] and b.interrupted.is_set() and b._message_interrupt and "did NOT run yet" in b.feedback[-1]
+    b.gate.confirm.assert_not_awaited()
+    assert not b.killswitch.stopped
+
+
+def test_done_is_not_believed_when_the_typing_never_ran(monkeypatch):
+    raw = SessionBrain.raw
+
+    async def lost(self, lines):
+        self._lost_text = "hello"
+        await raw(self, lines)
+
+    monkeypatch.setattr(SessionBrain, "raw", lost)
+    b, _, _ = scenario(monkeypatch, ['done "typed hello"'], {})
+    assert b._done_summary is None and "never ran" in b.feedback[-1] and not b._lost_text
+    # A plan that was cancelled before its typing is where that comes from.
+    async def cancelled(self, lines):
+        self.interrupt("plan changed")
+        cmd = parse_line('type "hello"', width=200, height=100)
+        await self._dispatch(cmd, ActionTiming(1, 1, cmd.raw), self.ring.newest())
+
+    monkeypatch.setattr(SessionBrain, "raw", cancelled)
+    b, _, _ = scenario(monkeypatch, ["press tab"], {})
+    assert b._lost_text == "hello"

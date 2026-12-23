@@ -64,6 +64,7 @@ const NAMED: &[(&str, u16)] = &[
     ("right", 0x27),
     ("down", 0x28),
     ("forwarddelete", 0x2E),
+    ("del", 0x2E),
     ("help", 0x2F),
     ("cmd", 0x5B),
     ("win", 0x5B),
@@ -91,6 +92,7 @@ const EXTENDED: &[&str] = &[
     "right",
     "down",
     "forwarddelete",
+    "del",
     "cmd",
     "win",
     "rightcmd",
@@ -641,6 +643,7 @@ mod tests {
     fn named_letters_function_and_layout_keys() {
         assert_eq!(virtual_key("return").unwrap(), Vk::Code(0x0D));
         assert_eq!(virtual_key("cmd").unwrap(), Vk::Code(0x5B));
+        assert_eq!(virtual_key("del").unwrap(), Vk::Code(0x2E));
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));

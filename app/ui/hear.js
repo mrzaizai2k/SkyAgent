@@ -2,12 +2,14 @@
 // Only `open` and `search` may run early; everything else is left as said.
 (root=>{
 const B="(?<![\\p{L}\\p{N}])", E="(?![\\p{L}\\p{N}])";
-const VERB="open|mở|launch|search|look up|find|tìm(?: kiếm)?|close|đóng|tắt|bật|turn|play|phát|pause|stop|click|bấm|nhấn|press|type|gõ|write|viết|send|gửi|nhắn|reply|trả lời|say|text|message|call|gọi|copy|paste|move|delete|xóa|xoá|remove|create|tạo|make|add|thêm|scroll|cuộn|go|vào|show|check|xem|read|đọc|download|tải|upload|save|lưu|change|đổi|set|switch|chuyển|rename|import|zoom|wait";
+const VERB="open|mở|launch|search|look up|find|tìm(?: kiếm)?|close|đóng|tắt|bật|turn|play|phát|pause|stop|click|bấm|nhấn|press|type|gõ|write|viết|send|gửi|nhắn|reply|trả lời|say|text|message|call|gọi|copy|paste|move|delete|xóa|xoá|remove|create|tạo|make|add|thêm|scroll|cuộn|go|vào|show|check|xem|read|đọc|download|tải|upload|save|lưu|change|đổi|set|switch|chuyển|rename|import|zoom|wait|duplicate|undo|redo|select|chọn|drag|resize|rotate|put|sửa";
 // Command words that are not also part of a name ("Downloads", "Play Store").
 const NEXT="open|mở|search|find|tìm|close|đóng|click|bấm|type|gõ|send|gửi|nhắn|scroll|cuộn";
-const FILL="hello|hi|hey|alo|ok(?:ay)?|uh+|um+|hm+|er+|oh|ah|so|well|please|now|ờ|à|ừ|ơ|rồi|and|then|và|sau đó|(?:can|could|would|will) you(?: please)?|i want (?:you )?to|help me(?: to)?|giúp (?:tôi|mình|em|anh)|hãy|skyagent|sky agent";
-const NO="no,? (?:no|wait)|wait|hold on|actually|never ?mind|không phải|khoan(?: đã)?|à không|nhầm(?: rồi)?|thôi";
-const re=(s,f="iu")=>new RegExp(s,f);
+const FILL="hello|hi|hey|alo|ok(?:ay)?|uh+|um+|hm+|er+|oh|ah|so|well|please|now|ờ|à|ừ|ơ|rồi|and|then|và|sau đó|(?:can|could|would|will) you(?: please)?|i (?:want|need) (?:you )?to|you (?:should|need to|have to)|(?:tôi|mình|em|anh) (?:muốn|cần)(?: bạn)?(?= (?:VERB))|bạn hãy|help me(?: to)?|giúp (?:tôi|mình|em|anh)|hãy|skyagent|sky agent";
+const NO="no,? (?:no|wait)|(?:no|không)(?=\\s*,)|i mean(?:t)?|ý (?:tôi|mình|em|anh) là|wait|hold on|actually|never ?mind|không phải|khoan(?: đã)?|à không|nhầm(?: rồi)?|thôi";
+const re=(s,f="iu")=>new RegExp(s.replaceAll("(?:VERB)",`(?:${VERB})`),f);
+// A wish is a request too, also without a command word: "I want a duplicate of it".
+const wish=re(`^(?:[\\s,.…!?]*(?:ok(?:ay)?|uh+|um+|so|well|now|and|then|please|ờ|à|ừ|rồi|và)${E})*[\\s,.…!?]*(?:i (?:want|need)|(?:tôi|mình|em|anh) (?:muốn|cần))${E}`);
 const lead=re(`^(?:[\\s,.…!?]*(?:${FILL})${E})*[\\s,.…!?]*`);
 const tail=re(`[\\s,.…!?]*(?:${B}(?:for me|please|now|giúp (?:tôi|mình|em|anh)|cho (?:tôi|mình|em|anh)|đi|nhé|nha|and|then|rồi|và|sau đó)${E}[\\s,.…!?]*)+$`);
 // A joint counts only when a new command follows, so "salt and pepper" stays whole.
@@ -43,7 +45,7 @@ function hear(text,searchable=[],site=""){
   const said=p.raw.replace(lead,"");
   const t=bare(clean(said.replace(tail,"")));
   if(!t){if(p.undone&&out.length)out.at(-1).dropped=true;continue}
-  const one={t,verb:verb.test(t),kind:"other",closed:p.ended,dropped:p.undone,sorry:p.sorry};
+  const one={t,verb:verb.test(t)||wish.test(p.raw),kind:"other",closed:p.ended,dropped:p.undone,sorry:p.sorry};
   let m;
   if(m=clean(said).match(open)){
    const end=m[1].match(after);
