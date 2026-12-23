@@ -19,10 +19,12 @@ const after=re(`[,.;…!?]+(?:\\s|$)|\\s+(?:and|then|rồi|và|sau đó|for|cho|
 const vague=re(`^(?:it|this|that|them|a|an|new|tab|window|file|link|nó|cái|cái này)${E}|${B}(?:in|on|with|from|at|trong|trên|ở|bằng|tab|window|file|chat|message|thread|link|settings?)${E}`);
 const search=re(`^(?:search|look up|tìm(?: kiếm)?)(?:\\s+(?:for|about|về))?\\s+(.+)$`);
 const place=re(`\\s+(?:on|in|trên|ở)\\s+(\\S+(?:\\s+\\S+)?)$`);
+const bare=s=>s.replace(/[\s,.;…!?]+$/u,"");
+const verb=re(`^(?:${VERB}|launch)${E}`);
 const clean=s=>s.replace(/\s+/g," ").trim();
 
 // {t: words, kind: open|search|other, name|q+site, closed: nothing said later can change it, dropped}
-function hear(text,searchable=[]){
+function hear(text,searchable=[],site=""){
  const parts=[];
  let from=0;
  const cuts=[];
@@ -37,16 +39,15 @@ function hear(text,searchable=[]){
  }
  parts.push({raw:text.slice(from),ended:false,sorry,undone:false});
  const out=[];
- let site="";
  for(const p of parts){
   const said=p.raw.replace(lead,"");
-  const t=clean(said.replace(tail,""));
+  const t=bare(clean(said.replace(tail,"")));
   if(!t){if(p.undone&&out.length)out.at(-1).dropped=true;continue}
-  const one={t,kind:"other",closed:p.ended,dropped:p.undone,sorry:p.sorry};
+  const one={t,verb:verb.test(t),kind:"other",closed:p.ended,dropped:p.undone,sorry:p.sorry};
   let m;
   if(m=clean(said).match(open)){
    const end=m[1].match(after);
-   let name=clean((end?m[1].slice(0,end.index):m[1]).replace(tail,"")).replace(/^(?:the|my|cái)\s+/iu,"").replace(/\s+(?:app|application|website|folder)$/iu,"");
+   let name=bare(clean((end?m[1].slice(0,end.index):m[1]).replace(tail,""))).replace(/^(?:the|my|cái)\s+/iu,"").replace(/\s+(?:app|application|website|folder)$/iu,"");
    // "open Facebook search for cats", said without a joint: two commands.
    const more=end&&clean(m[1].slice(end.index).replace(tail,"")).replace(lead,"").replace(/^(?:for|cho)$/iu,"");
    if(name&&name.split(" ").length<=4&&!vague.test(name)){

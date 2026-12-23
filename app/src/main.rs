@@ -661,14 +661,35 @@ fn keep_keyboard(hwnd: isize, time: D) {
 /// "open Facebook and then ..." is still being said: Facebook opens behind the
 /// bar. The keyboard stays here, or the rest would be typed into Facebook.
 /// Only opens and searches ever come this way, never a click or a key.
+/// front: heard by our own microphone, which needs no keyboard, so it opens
+/// in front.
 #[tauri::command]
-async fn hear(window: tauri::WebviewWindow, name: String, search: Option<String>) -> R<()> {
+async fn hear(window: tauri::WebviewWindow, name: String, search: Option<String>, front: Option<bool>) -> R<()> {
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
     if name.is_empty() || name.len() > 80 || search.as_ref().is_some_and(|s| s.is_empty() || s.len() > 300) {
         return Err("not a name".into());
     }
-    if BUSY.load(SeqCst) || !in_front() || !data_dir()?.join("full-control").exists() {
+    let front = front.unwrap_or(false);
+    if BUSY.load(SeqCst) || !(front || in_front()) || !data_dir()?.join("full-control").exists() {
         return Err("not now".into());
+    }
+    if front {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let site = name.to_lowercase();
+            let result = match search {
+                Some(words) => win::open::open(&search_url(&site, &words).ok_or("open_not_found")?),
+                None => match win::open::open_named(&name) {
+                    Err(e) if e == "open_not_found" => {
+                        win::open::open(sites()["open"][&site].as_str().ok_or("open_not_found")?)
+                    }
+                    r => r,
+                },
+            };
+            keep_on_top(hwnd);
+            result.map(|_| ())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     }
     let _ = window.run_on_main_thread(|| unsafe {
         LockSetForegroundWindow(LSFW_LOCK);
@@ -692,6 +713,84 @@ async fn hear(window: tauri::WebviewWindow, name: String, search: Option<String>
     note(&format!("opened behind: {result:?}"));
     keep_keyboard(hwnd, D::from_secs(3));
     result.map(|_| ())
+}
+
+/// The user turned the microphone on (and not off since).
+static MIC: AtomicBool = AtomicBool::new(false);
+
+#[derive(serde::Serialize)]
+struct MicReady {
+    token: String,
+    names: Vec<String>,
+}
+
+/// Starts the speech service. The names it may hear: the user's own list
+/// first, then sites, then installed apps.
+#[tauri::command]
+async fn mic_on(app: tauri::AppHandle) -> R<MicReady> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = app.try_state::<Services>().ok_or("No services")?.speech()?;
+        let own = std::fs::read_to_string(data_dir()?.join("names.txt")).unwrap_or_default();
+        let mut names: Vec<String> = own.trim_start_matches('\u{feff}').lines().map(|l| l.trim().to_string()).collect();
+        names.extend(sites()["open"].as_object().into_iter().flat_map(|s| s.keys().cloned()));
+        names.extend(win::open::app_names());
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|n| !n.is_empty() && n.len() <= 60 && seen.insert(n.to_lowercase()));
+        names.truncate(100);
+        Ok(MicReady { token, names })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The tray icon carries a green dot while the microphone is on.
+#[tauri::command]
+fn mic_state(app: tauri::AppHandle, on: bool) {
+    MIC.store(on, SeqCst);
+    let Some(tray) = app.tray_by_id("main") else { return };
+    let plain = tauri::include_image!("icons/icon.png");
+    let (w, h) = (plain.width() as i32, plain.height() as i32);
+    let mut rgba = plain.rgba().to_vec();
+    if on {
+        let r = w / 4;
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as i32 % w - (w - r), i as i32 / w - (h - r));
+            if x * x + y * y <= r * r {
+                px.copy_from_slice(&[67, 192, 122, 255]);
+            }
+        }
+    }
+    let _ = tray.set_icon(Some(tauri::image::Image::new_owned(rgba, w as u32, h as u32)));
+    let _ = tray.set_tooltip(Some(if on { "SkyAgent: the microphone is on" } else { "SkyAgent" }));
+}
+
+/// The click on the microphone is the permission: the browser's own question
+/// does not fit in the bar. Only the bar's page, and only while the mic is on.
+fn allow_microphone(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler};
+    window.with_webview(|webview| {
+        // SAFETY: called on the window's own thread, as WebView2 requires.
+        let _ = unsafe {
+            webview.controller().CoreWebView2().and_then(|core| {
+                core.add_PermissionRequested(
+                    &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        args.PermissionKind(&mut kind)?;
+                        if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                            args.SetState(if MIC.load(SeqCst) {
+                                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                            } else {
+                                COREWEBVIEW2_PERMISSION_STATE_DENY
+                            })?;
+                        }
+                        Ok(())
+                    })),
+                    &mut 0,
+                )
+            })
+        };
+    })
 }
 
 /// A separate copy for trying the bar: no brain, its own log. Tests only.
@@ -785,7 +884,8 @@ fn main() {
             }
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .data_directory(local.join(if probing() { "webview-probe" } else { "webview" }))
-                .build()?;
+                .build()
+                .and_then(|window| allow_microphone(&window))?;
             show(app.handle());
             let claude = services::claude_picked();
             let brains = [
@@ -803,7 +903,7 @@ fn main() {
                 .separator()
                 .text("quit", "Quit")
                 .build()?;
-            TrayIconBuilder::new()
+            TrayIconBuilder::with_id("main")
                 .icon(tauri::include_image!("icons/icon.png"))
                 .tooltip("SkyAgent")
                 .menu(&menu)
@@ -846,7 +946,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            run, preload, hear, searchable, note, typing, leftover, stop, add, readiness, expand, hide, drag
+            run, preload, hear, searchable, note, mic_on, mic_state, typing, leftover, stop, add, readiness, expand, hide, drag
         ])
         // Closing hides the bar and keeps it warm; Quit is in the tray menu.
         .on_window_event(|window, event| {
@@ -899,11 +999,12 @@ mod tests {
             run_task(
                 Client::new(cfg, ws, backends),
                 &task,
+                &[],
                 |step| {
                     println!("{step}");
                     Ok(())
                 },
-                || {},
+                0,
             )
             .unwrap();
             assert!(handles.posted.borrow().is_empty());

@@ -46,7 +46,7 @@ async def one(s, k, names):
     setup = {"model": MODEL, "generationConfig": {"responseModalities": ["TEXT"]},
              "inputAudioTranscription": {"languageCodes": [], **({"customVocabulary": names} if names else {})}}
     try:
-        async with websockets.connect(URL, additional_headers={"x-goog-api-key": k}, open_timeout=10) as ws:
+        async with websockets.connect(URL, additional_headers={"x-goog-api-key": k}, open_timeout=10, close_timeout=0.5) as ws:
             await ws.send(json.dumps({"setup": setup}))
             await asyncio.wait_for(ws.recv(), 10)
             t0 = time.monotonic()
@@ -61,8 +61,11 @@ async def one(s, k, names):
             job = asyncio.create_task(send())
             said, stop = t0 + begin / 32000, t0 + end / 32000
             try:
+                # A fixed end: messages can go on after the sound has stopped.
+                end_at = t0 + len(pcm) / 32000 + 3.5
                 while True:
-                    m = json.loads(await asyncio.wait_for(ws.recv(), 4 if job.done() else 20))
+                    m = json.loads(await asyncio.wait_for(ws.recv(), max(0.01, end_at - time.monotonic())))
+                    r["messages"] = r.get("messages", 0) + 1
                     c, now = m.get("serverContent") or {}, time.monotonic()
                     r["usage"] = m.get("usageMetadata") or r["usage"]
                     if (c.get("interimInputTranscription") or {}).get("text") and r["first"] is None:
@@ -73,7 +76,8 @@ async def one(s, k, names):
                         r["final"] = now - stop
             except asyncio.TimeoutError:
                 pass
-            await job
+            finally:
+                job.cancel()
     except Exception as e:  # the message may carry the address, never the key
         r["error"] = f"{type(e).__name__}: {str(e).replace(k, '***')[:200]}"
     return r
@@ -92,14 +96,23 @@ async def main():
     k = key()
     todo = [s for s in json.loads((HERE / "sentences.json").read_text(encoding="utf-8")) if (REC / f"{s['id']}.wav").exists()]
     print(f"{len(todo)} recordings")
-    gate = asyncio.Semaphore(4)
+    gate = asyncio.Semaphore(5)
+    began = time.monotonic()
 
     async def run(s, names):
         async with gate:
-            return await one(s, k, names)
+            try:
+                r = await asyncio.wait_for(one(s, k, names), 25)
+            except asyncio.TimeoutError:
+                r = dict(id=s["id"], first=None, final=None, text="", usage=None, error="took over 25 s")
+            print(f"  {time.monotonic() - began:4.0f}s sentence {s['id']} {'names' if names else 'plain'} "
+                  f"messages={r.get('messages')} {r['error'] or 'ok'}", file=sys.stderr, flush=True)
+            return r
 
-    for label, names in (("no names list", None), ("with names list", NAMES)):
-        got = await asyncio.gather(*(run(s, names) for s in todo))
+    runs = (("no names list", None), ("with names list", NAMES))
+    everything = await asyncio.gather(*(run(s, names) for _, names in runs for s in todo))
+    for n, (label, _) in enumerate(runs):
+        got = everything[n * len(todo):][: len(todo)]
         cmds = commands([r["text"] for r in got])
         print(f"\n=== {label}")
         bad = total = good = 0

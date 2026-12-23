@@ -592,6 +592,21 @@ fn default_browser() -> Option<String> {
     path.rsplit('\\').next().map(str::to_string)
 }
 
+/// Names in the Start menu, short ones first: what a speech model may hear.
+pub fn app_names() -> Vec<String> {
+    let mut names = on_shell_thread(|| apps().map_err(|e| e.to_string())).unwrap_or_default();
+    names.retain(|(n, id)| {
+        let (n, id) = (n.to_lowercase(), id.to_lowercase());
+        n.chars().count() <= 24
+            && !["uninstall", "readme", "help", "documentation", "website", "setup"].iter().any(|w| n.contains(w))
+            && !id.starts_with("http")
+    });
+    let mut names: Vec<String> = names.into_iter().map(|(n, _)| n).collect();
+    names.sort_by_key(|n| (n.split_whitespace().count(), n.to_lowercase()));
+    names.dedup();
+    names
+}
+
 /// Opens an app, a web address or a folder while the user is still speaking:
 /// in sight behind the bar, and the keyboard stays with the bar, or the rest
 /// of the sentence would be typed into it. The window, once there is one.
@@ -718,6 +733,19 @@ fn launch(name: &str) -> Result<&'static str, String> {
     }
     std::thread::sleep(Duration::from_millis(250));
     Ok(kind)
+}
+
+/// `open`, but an app only by its real name, never the nearest one: the name
+/// was heard, and a site or the planner may know it better.
+pub fn open_named(name: &str) -> Result<&'static str, String> {
+    let name = name.to_string();
+    on_shell_thread(move || {
+        if fixed(&name).is_none() {
+            let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
+            pick(&apps, &name).filter(|(shown, _)| same_app(shown, &name)).ok_or("open_not_found")?;
+        }
+        launch(&name)
+    })
 }
 
 pub fn open(name: &str) -> Result<&'static str, String> {

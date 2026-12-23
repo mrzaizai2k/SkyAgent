@@ -29,6 +29,9 @@ struct Config {
     /// "chatgpt" (the default) or "claude"; the brain reads it for each task.
     #[allow(dead_code)]
     planner: Option<String>,
+    /// Minutes of speech a day that may go to Gemini (120); read by live_relay.py.
+    #[allow(dead_code)]
+    speech_minutes: Option<f64>,
 }
 
 fn config_path() -> R<PathBuf> {
@@ -106,6 +109,11 @@ impl Config {
             cmd.env("SKYAGENT_CONFIG", config_path()?);
             exported.push_str(":SKYAGENT_CONFIG/p");
         }
+        if service == "speech" {
+            cmd.env("SKYAGENT_GEMINI_KEY", crate::data_dir()?.join("gemini-key.txt"));
+            cmd.env("SKYAGENT_CONFIG", config_path()?);
+            exported.push_str(":SKYAGENT_GEMINI_KEY/p:SKYAGENT_CONFIG/p");
+        }
         cmd.env("WSLENV", exported.trim_start_matches(':'))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -150,6 +158,7 @@ pub struct Services {
     state: Arc<Mutex<R<String>>>,
     closing: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+    speech: Mutex<Option<(OwnedChild, String)>>,
 }
 
 impl Services {
@@ -167,6 +176,7 @@ impl Services {
             state,
             closing,
             worker: Mutex::new(Some(worker)),
+            speech: Mutex::new(None),
         }
     }
 
@@ -190,7 +200,36 @@ impl Services {
         }
     }
 
+    /// The speech service, started with the first click on the microphone.
+    /// Its token.
+    pub fn speech(&self) -> R<String> {
+        let mut speech = self.speech.lock().map_err(|e| e.to_string())?;
+        if let Some((child, token)) = speech.as_mut()
+            && child.alive()?
+            && port(8767)
+        {
+            return Ok(token.clone());
+        }
+        let replacing = speech.is_some();
+        drop(speech.take());
+        let deadline = Instant::now() + D::from_secs(5);
+        while replacing && Instant::now() < deadline && port(8767) {
+            thread::sleep(D::from_millis(150));
+        }
+        if port(8767) {
+            return Err("Port 8767 is occupied by another process".into());
+        }
+        let token = owner::random_hex()?;
+        let mut child = Config::load()?.launch("speech", Some(&token))?;
+        ready(&mut child, "speech", 8767, &self.closing)?;
+        *speech = Some((child, token.clone()));
+        Ok(token)
+    }
+
     pub fn shutdown(&self) {
+        if let Ok(mut speech) = self.speech.lock() {
+            drop(speech.take());
+        }
         self.closing.store(true, SeqCst);
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = worker.join();
@@ -311,7 +350,7 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.distro.is_none() && cfg.wsl_root.is_none() && cfg.dexter_command.is_empty());
         let cfg: Config = serde_json::from_str(
-            r#"{"distro":"Local Linux","planner":"claude","dexter_command":["local-dexter","serve"]}"#,
+            r#"{"distro":"Local Linux","planner":"claude","speech_minutes":30,"dexter_command":["local-dexter","serve"]}"#,
         )
         .unwrap();
         assert_eq!(cfg.distro.as_deref(), Some("Local Linux"));

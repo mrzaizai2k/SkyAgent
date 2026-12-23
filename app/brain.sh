@@ -30,6 +30,12 @@ brain)
     set -- brain-venv/bin/freefall serve --host 127.0.0.1 --port 8765 --provider "$SKYAGENT_CHATGPT" --pointer dexter:ws://127.0.0.1:8766/ws
     log=brain.log
     ;;
+speech)
+    : "${FREEFALL_OWNER_TOKEN:?}"
+    export PYTHONDONTWRITEBYTECODE=1 FREEFALL_DATA_DIR="$PWD/brain-venv/data"
+    set -- brain-venv/bin/python -m freefall.audio.live_relay
+    log=speech.log
+    ;;
 dexter)
     shift
     log=dexter.log

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:8767; style-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box}
 html{background:transparent}
@@ -13,13 +13,14 @@ input::placeholder{color:#d4d4dc}
 time{font:12px Consolas;color:#d4d4dc}
 button{flex:none;width:30px;height:30px;border:0;border-radius:50%;display:grid;place-items:center;font:14px 'Segoe UI';color:#e4e4ea;background:none;cursor:pointer}
 button:hover{background:rgba(255,255,255,.2);color:white}
+#mic svg{width:17px;fill:currentColor}#mic.on{background:#2f7d4f;color:#fff}#mic.hearing{background:#43c07a;color:#0d2014;box-shadow:0 0 0 3px rgba(67,192,122,.35)}#mic.wait{background:#8a6a2c;color:#fff}button:focus-visible{outline:2px solid #ffae80}
 #stop{background:#f7f3ee}#stop::before{content:"";width:11px;height:11px;border-radius:2px;background:#232428}#stop:hover{background:white}
 #list{margin:0;padding:0 14px;list-style:none;max-height:88px;overflow:hidden;font-size:12.5px;line-height:22px}
 #list li{display:flex;gap:8px;white-space:nowrap}
 #list li>b{flex:none;width:12px;font-weight:400;text-align:center}
 #list li>span{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
 #list li>i{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:right;font-style:normal;color:#ffc9a8}
-.now>span{font-weight:600}.waiting,.hearing{color:#dcdce4}.done{color:#a9e5b5}.skipped{color:#bdbdc6}.skipped>span{text-decoration:line-through}.hearing>span{font-style:italic}
+.now>span{font-weight:600}.waiting,.hearing{color:#dcdce4}.done{color:#a9e5b5}.skipped{color:#bdbdc6}.skipped>span{text-decoration:line-through}.hearing>span{font-style:italic}.ignored{color:#9a9aa5;cursor:pointer}.ignored:hover{color:#fff}
 #msg{margin:0;padding:2px 16px 8px;max-height:64px;overflow:auto;font-size:12.5px;line-height:1.4;overflow-wrap:anywhere}
 #msg:empty,.busy #hide,body:not(.busy) #stop{display:none}
 </style>
@@ -28,10 +29,13 @@ button:hover{background:rgba(255,255,255,.2);color:white}
 <svg viewBox="0 0 64 64"><path d="M7 30 56 9 39 55 30 36 46 19 24 33Z"/></svg>
 <input id="task" maxlength="300" autofocus autocomplete="off" spellcheck="false" placeholder="Control computer" aria-label="Task">
 <time id="timer"></time>
+<button type="button" id="mic"><svg viewBox="0 0 24 24"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 0 0-7 0v6A3.5 3.5 0 0 0 12 15Zm6-3.500a6 6 0 0 1-12 0H4.200a7.800 7.800 0 0 0 6.900 7.700V22h1.800v-2.800a7.800 7.800 0 0 0 6.900-7.700Z"/></svg></button>
 <button type="button" id="stop" aria-label="Stop" title="Stop"></button>
 <button type="button" id="hide" aria-label="Hide" title="Hide">✕</button>
 </form>
 <ul id="list" role="status"></ul>
 <p id="msg"></p>
 <script src="hear.js"></script>
-<script src="app.js"></script></body></html>
+<script src="speech.js"></script>
+<script src="app.js"></script>
+<script src="mic.js"></script></body></html>

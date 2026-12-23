@@ -4,7 +4,7 @@ let busy=false, stopped=false;
 
 // What was said, phrase by phrase: {t: text, s: waiting|now|done|skipped|hearing}
 let rows=[], step="", hearing=null;
-const marks={done:"✓",now:"▸",waiting:"·",skipped:"–",hearing:"…"};
+const marks={ignored:"?",done:"✓",now:"▸",waiting:"·",skipped:"–",hearing:"…"};
 let height=0;
 const fit=()=>{
  const h=52+$("list").offsetHeight+$("msg").offsetHeight+($("list").offsetHeight?6:0);
@@ -22,6 +22,7 @@ const draw=()=>{
  $("list").replaceChildren(...shown().map(r=>{
   const li=document.createElement("li");li.className=r.s;
   const add=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;li.append(e)};
+  if(r.s==="ignored"){li.title="Not a command, so nothing was done. Click to do it.";li.onclick=()=>{rows=rows.filter(x=>x!==r);submit(r.t)}}
   add("b",marks[r.s]);add("span",r.t);if(r.s==="now"&&busy)add("i",step);
   return li;
  }));
@@ -55,6 +56,8 @@ async function waitReady(){
  }
 }
 
+// When a task last ended with something said, maybe a question.
+let asked=-1e9;
 let adding=Promise.resolve();
 async function submit(task,done=[]){
  task=task.trim();
@@ -87,7 +90,7 @@ async function submit(task,done=[]){
  const start=performance.now();
  const tick=()=>{$("timer").textContent=((performance.now()-start)/1000).toFixed(1)+" s"};
  const timer=setInterval(tick,100);
- let said="", last="Done", ok=false;
+ let said="", last="Done", ok=false;asked=-1e9;
  const updates=new Channel();
  updates.onmessage=text=>{
   const i=text.indexOf("|"), kind=text.slice(0,i), body=text.slice(i+1);
@@ -105,7 +108,7 @@ async function submit(task,done=[]){
  try{
   await waitReady();
   await invoke("run",{task,done,updates});
-  ok=true;message(said||last);
+  ok=true;message(said||last);if(said)asked=performance.now();
  }catch(err){message(String(err))}
  finally{
   rest=await invoke("leftover").catch(()=>[]);
@@ -125,6 +128,7 @@ async function submit(task,done=[]){
 // What only opens something starts at once, behind the bar; the rest needs the
 // keyboard, which the bar holds until the user has finished.
 const NAME_MS=500, SEARCH_MS=1500, END_MS=3000, MORE_MS=6000; // Win + H itself can pause for 2.8 s
+const RECENT_MS=60000;
 const box=$("task");
 let searchable=[], early=[], lastKey=-1e9, lastWord=0, listening=0;
 invoke("searchable").then(s=>searchable=s,()=>{});
@@ -180,6 +184,32 @@ window.spoken=async text=>{
   note(`word ${w.length}`);
   await new Promise(r=>setTimeout(r,330));
  }
+};
+
+// SkyAgent's own microphone (mic.js); what runs is decided in speech.js.
+const trim=()=>{rows=rows.slice(-6);draw()};
+const speechIn=new Speech({
+ hear:(text,site)=>hear(text,searchable,site),
+ busy:()=>busy,
+ asked:()=>performance.now()-asked<RECENT_MS,
+ open:async c=>{
+  if(busy)return false;
+  const r={t:c.t,s:"now"};
+  rows=rows.filter(r=>r.s==="done").slice(-2);rows.push(r);message("");draw();
+  try{await invoke("hear",{...(c.kind==="open"?{name:c.name}:{name:c.site,search:c.q}),front:true});r.s="done"}
+  catch{rows=rows.filter(x=>x!==r)}
+  if(!busy)draw();
+  return r.s==="done";
+ },
+ run:(text,done)=>submit(text,done),
+ stop:()=>{if(busy)$("stop").onclick();else{rows=[];draw()}},
+ ignore:text=>{rows=rows.filter(r=>r.s!=="ignored");rows.push({t:text,s:"ignored"});trim()},
+});
+window.heard=m=>{
+ if(m.type==="interim"){hearing=m.text;speechIn.interim(m.text);draw()}
+ else if(m.type==="final"){hearing=null;speechIn.final(m.text);draw()}
+ else if(m.type==="quiet"||m.type==="off"){hearing=null;speechIn.fresh();draw()}
+ else if(m.type==="problem")message(m.text);
 };
 
 $("stop").onclick=()=>{stopped=true;doing("Stopping…");invoke("stop")};
