@@ -268,7 +268,9 @@ fn is_window_of(name: &str, id: &str, window_id: &str, exe: &str) -> bool {
         return false;
     }
     if id.ends_with(".exe") {
-        return id.rsplit('\\').next() == Some(exe.as_str());
+        // Some installers write the path with dots: `c:.users.me.capcut.exe`.
+        let gap = if id.contains('\\') { '\\' } else { '.' };
+        return id.strip_suffix(exe.as_str()).is_some_and(|path| path.is_empty() || path.ends_with(gap));
     }
     let stem = exe.trim_end_matches(".exe");
     let name = name.to_lowercase();
@@ -839,6 +841,10 @@ mod tests {
         assert!(is_window_of("Zalo", "com.vng.zalo", "", "Zalo.exe"));
         assert!(is_window_of("Moonlight", "{6D80}\\Moonlight Game\\Moonlight.exe", "", "Moonlight.exe"));
         assert!(!is_window_of("Notepad", "Microsoft.WindowsNotepad!App", "", "zalo.exe"));
+        let capcut = "c:.users.admin.appdata.local.capcut.apps.10.0.0.4298.capcut.exe";
+        assert!(is_window_of("CapCut", capcut, "", "CapCut.exe"));
+        assert!(!is_window_of("CapCut", capcut, "", "cut.exe") && !is_window_of("CapCut", capcut, "", "zalo.exe"));
+        assert!(!is_window_of("B", "{6D80}\\a.b.exe", "", "b.exe"));
         assert!(title_ends_with_app("Tab 1 image.png - WPS Photos \u{200e}", "wps photos"));
         assert!(title_ends_with_app("Quy Nhon trip.png \tWPS Photos", "WPS Photos"));
         assert!(!title_ends_with_app("My WPS Photos", "WPS Photos"), "a page or a file, not the app");

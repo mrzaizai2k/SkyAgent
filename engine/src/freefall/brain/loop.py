@@ -100,6 +100,8 @@ ADOPT_NEVER = frozenset(
         "com.apple.localauthentication.uiagent",
     }
 )
+# The client did nothing at all: the screen will not react to it.
+NOTHING_DONE = {"stale_target", "open_not_found", "close_not_found", "close_not_open"}
 # How these start, so an early plan knows it was already told the same.
 PLAN_CHANGED = "The screen is not what your plan expected"
 OWN_INTERRUPTS = ("plan changed", "target missed", "command rejected", "handed to the stronger model")
@@ -1560,7 +1562,7 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
-            self._nothing_sent = res.error == "stale_target"
+            self._nothing_sent = str(res.error or "").split(":")[0].strip() in NOTHING_DONE
         if cmd.verb in MUTATING and not self._nothing_sent:
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its

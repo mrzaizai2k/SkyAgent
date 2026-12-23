@@ -7,6 +7,7 @@ import math
 import os
 import re
 import uuid
+from collections import Counter
 from contextlib import suppress
 from io import BytesIO
 from statistics import fmean, median
@@ -15,7 +16,7 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import NOTHING_DONE, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, element_name, parse_line, quote
 from ..elements import _clean_text
@@ -636,7 +637,8 @@ RECOVERY_HINTS = {
     "in an app that is already open.",
     "close_not_found": "no installed app has that name. close takes the app's own name, not a page, chat or tab in it. "
     "Do not try close again for it: when its window is the one in front, write press alt+f4.",
-    "close_not_open": "that app has no open window, so there is nothing to close.",
+    "close_not_open": "Windows found no open window of that app. If you see its window anyway, click the X in its corner, "
+    "then look: some apps show their start window next, and that has an X too. Never open the app again to close it.",
     "close_still_open": "the app was asked to close but still has a window open: it may be asking whether to save. "
     "Never choose Save or Don't save for the user: if it asks that, tell the user with say.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
@@ -648,6 +650,7 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
 }
 CLIENT_SAID = ("open_not_found", "close_not_found", "close_not_open", "close_still_open")
+SAME_FAILURES = 2  # the same open or close is not tried a third time
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 MAX_MISSES = 5  # the same where each one leads to a new plan
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -689,6 +692,7 @@ class SessionBrain(Steering, Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._said_no: Counter = Counter()  # lines the PC could do nothing with, this task
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.gate.said = lambda: " ".join([self.task or "", *self.transcript])
@@ -893,6 +897,20 @@ class SessionBrain(Steering, Brain):
         return f or newest or frame
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if self.steering and cmd.verb in ("open", "close") and self._said_no[cmd.raw] >= SAME_FAILURES:
+            if assessment is not None:
+                assessment.cancel()
+            return await self.new_plan(
+                cmd, timing, f"{cmd.raw} was not run again: it already failed {SAME_FAILURES} times for the same reason. "
+                "Do it another way, or tell the user with say what does not work"
+            )
+        await self._dispatch_line(cmd, timing, frame, assessment, plan)
+        if str(timing.extra.get("error")).split(":")[0].strip() in NOTHING_DONE:
+            self._said_no[cmd.raw] += 1
+        elif cmd.verb == "open" and timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
+            self._said_no.clear()  # there is a window to close now
+
+    async def _dispatch_line(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb in STEER_VERBS and not self.refuses(cmd):
             return await self.steer(cmd, timing, frame, assessment)
         if cmd.verb == "done" and self.done_too_early():
