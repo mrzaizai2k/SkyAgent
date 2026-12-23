@@ -17,7 +17,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line, quote
+from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, element_name, parse_line, quote
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -316,15 +316,36 @@ class WireGate(SafetyGate):
             telemetry.event("check", text=f"safety: {step} -> {judged.verdict}: {judged.say} (why: {verdict.reason})")
         return judged
 
+    def serious(self, cmd, verdict) -> bool:
+        """It deletes, pays or the like: by the gate's rule, or by the name of
+        what is pressed. A long name is content (a chat whose row says that a
+        message was deleted), not a Delete button."""
+        if CONTENT_TARGET.match(verdict.reason.removeprefix("target is ")):
+            return False
+        if ALWAYS_ASK.search(verdict.reason):
+            return True
+        if cmd.verb in ("type", "el_type", "open", "say", "note"):
+            return False
+        names = re.findall(r'"([^"]*)"', f"{getattr(cmd, 'source', None) or ''} {describe_command(cmd)}")
+        table = getattr(getattr(self.s, "elements", None), "latest", None)
+        if cmd.verb in ("click", "double") and table is not None:
+            x, y = cmd.args["x"], cmd.args["y"]
+            hits = [
+                el for el in table.elements.values()
+                if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+            ]
+            if hits:  # the smallest: Cancel in a box called "Delete message?" is Cancel
+                names.append(element_name(min(hits, key=lambda el: el["w"] * el["h"])))
+        # What Dexter was asked to click ("Click the Delete button in the menu").
+        return any(len(n.split()) <= 6 and ALWAYS_ASK.search(n) for n in names) or bool(
+            ALWAYS_ASK.search(cmd.args.get("asked_for") or "")
+        )
+
     async def ask(self, cmd, verdict):
         s = self.s
-        # Test version: no look by the model. Deleting, paying and the like
-        # still ask, also when only the line itself says so (tap "Delete").
-        named = CONTENT_TARGET.match(verdict.reason.removeprefix("target is "))
-        serious = ALWAYS_ASK.search(verdict.reason) and not named
-        if not named and cmd.verb in ("click", "double", "press", "point", "el_press"):
-            serious = serious or ALWAYS_ASK.search(getattr(cmd, "source", None) or "") or ALWAYS_ASK.search(cmd.raw)
-        if fastcheck.safety_off() and not serious:
+        # Test version: no look by the model. What deletes, pays and the like
+        # goes straight to the user.
+        if fastcheck.safety_off() and not self.serious(cmd, verdict):
             if telemetry := getattr(s, "telemetry", None):
                 telemetry.event("check", text=f"no safety look: {describe_command(cmd)} ({verdict.reason})")
             return True
@@ -340,7 +361,7 @@ class WireGate(SafetyGate):
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         held = " (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""
         say = ""
-        if self.judge_provider is not None:
+        if self.judge_provider is not None and not fastcheck.safety_off():
             if await self.typing_undoable(cmd, verdict, target):
                 await s.label("Working")
                 return True

@@ -27,6 +27,7 @@ from ..providers.base import Message
 from . import fastcheck
 
 _GRADING: set[asyncio.Task] = set()  # looks that only measure; nothing waits for them
+DRAWN_S = 0.4
 READS = 4  # OCR tries per expect
 STEER_VERBS = {"tap", "expect", "hard", "part", "skip"}
 MAX_PLANS = 3  # new plans after the first, per task
@@ -577,6 +578,7 @@ class Steering:
         """What the model would have said about the same picture. Measured
         in the background: the task goes on without it."""
         provider, task, did, clock = self.gate.judge_provider, self.task, self._last_did, self.clock
+        ring = self.ring
         late = self.telemetry.later() if hasattr(self.telemetry, "later") else None
         if late is None:
             return
@@ -585,8 +587,13 @@ class Steering:
         waited = clock.now() - began
 
         async def run():
+            # Windows names a new panel a moment before it is drawn: judge the
+            # last picture of the same window from the next moment, not an older one.
+            await asyncio.sleep(DRAWN_S)
+            front = frame.meta.get("foreground")
+            shown = next((x for x in reversed(ring.frames()) if x.meta.get("foreground") == front), None) or frame
             start = clock.now()
-            seen, there = await look(provider, task=task, did=did, expected=cmd.args["text"], frame=frame)
+            seen, there = await look(provider, task=task, did=did, expected=cmd.args["text"], frame=shown)
             took = f"{seen} {waited + clock.now() - start:.2f}s"
             self._note_grade(cmd, by, {**times, "ai": took}, late, f" | {there}" if seen != "yes" and there else "")
 

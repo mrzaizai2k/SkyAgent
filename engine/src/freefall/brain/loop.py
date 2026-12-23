@@ -1641,6 +1641,7 @@ class Brain:
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
+            sub.args["asked_for"] = instruction
             if guarded:
                 sub.args["foreground_only"] = True
             if guarded and sub.verb in ("click", "double"):

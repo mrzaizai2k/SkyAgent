@@ -150,7 +150,10 @@ def test_a_tap_on_delete_asks_even_without_a_known_target(monkeypatch):
     cmd = parse_line("click 5 5", width=100, height=100)
     cmd.source = 'tap "Delete"'
     assert not asyncio.run(gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6")))
-    s.request.assert_awaited()
+    s.request.assert_awaited_once()
+    cmd.source = 'tap "Nhóm chat: Tào Lao Bạn đã xóa một tin nhắn 54 phút trước"'
+    assert asyncio.run(gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6")))
+    s.request.assert_awaited_once()
 
 
 def test_a_fast_yes_is_graded_without_holding_up_the_task(monkeypatch, fast, tmp_path):
@@ -169,14 +172,43 @@ def test_a_fast_yes_is_graded_without_holding_up_the_task(monkeypatch, fast, tmp
     async def run():
         me = SimpleNamespace(
             gate=SimpleNamespace(judge_provider=object()), task="t", _last_did="tap", telemetry=log,
-            clock=SimpleNamespace(now=asyncio.get_running_loop().time),
+            clock=SimpleNamespace(now=asyncio.get_running_loop().time), ring=SimpleNamespace(frames=lambda: []),
         )
         me._note_grade = lambda *a, **k: steer.Steering._note_grade(me, *a, **k)
-        steer.Steering._grade(me, parse_line('expect "Tào Lao"'), "windows", {"windows": 0.4}, object(), me.clock.now())
+        steer.Steering._grade(me, parse_line('expect "Tào Lao"'), "windows", {"windows": 0.4}, SimpleNamespace(meta={}), me.clock.now())
         log.close()  # the task is over before the model answers
         assert "GRADE" not in path.read_text(encoding="utf-8")
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.6)
 
     asyncio.run(run())
     line = path.read_text(encoding="utf-8").splitlines()[-1]
     assert 'expect "Tào Lao" by windows: windows yes 0.40s, ai no 0.' in line and line.endswith("| the chat list")
+
+
+NAMES = [
+    ("Thu hồi tin nhắn", True), ("Gỡ", True), ("Delete", True), ("Thanh toán", True), ("Gửi", False),
+    ("Nhóm chat: Tào Lao Bạn đã xóa một tin nhắn 54 phút trước", False),
+]
+
+
+@pytest.mark.parametrize("name, asks", NAMES)
+@pytest.mark.parametrize("line", ["press #1", "click 15 15", "dexter"])
+def test_the_name_of_what_is_pressed_decides(monkeypatch, name, asks, line):
+    """`press #136 (menuitem "Thu hồi tin nhắn")` ran without asking: its
+    reason was only a risk score."""
+    monkeypatch.setenv("SKYAGENT_SAFETY", "0")
+    table = parse_table(dict(table="t", frame_seq=1, frame=[100, 100], elements=[
+        dict(n=1, role="menuitem", title=name, x=10, y=10, w=20, h=20)]))
+    known = SimpleNamespace(latest=None if line == "dexter" else table)
+    s = SimpleNamespace(
+        label=AsyncMock(), telemetry=None, cmd_id="c", elements=known, request=AsyncMock(return_value=False))
+    gate = WireGate.__new__(WireGate)
+    gate.s, gate.held = s, set()
+    gate.judge_provider = object()  # must not be asked
+    cmd = parse_line("click 15 15" if line == "dexter" else line, width=100, height=100, elements=table)
+    if line == "dexter":
+        if len(name.split()) > 6:
+            pytest.skip("Dexter gets short instructions")
+        cmd.args["asked_for"] = f'Click the "{name}" button'
+    assert asyncio.run(gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6"))) is (not asks)
+    assert s.request.await_count == (1 if asks else 0)
