@@ -25,6 +25,7 @@ from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, Verdict
 from ..safety.judge import ALWAYS_ASK, judge
 from ..tasks.routines import Recording
 from ..tasklog import TaskLog
+from . import fastcheck
 from .steer import STEER_VERBS, Steering, message_box
 
 
@@ -317,6 +318,16 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        # Test version: no look by the model. Deleting, paying and the like
+        # still ask, also when only the line itself says so (tap "Delete").
+        named = CONTENT_TARGET.match(verdict.reason.removeprefix("target is "))
+        serious = ALWAYS_ASK.search(verdict.reason) and not named
+        if not named and cmd.verb in ("click", "double", "press", "point", "el_press"):
+            serious = serious or ALWAYS_ASK.search(getattr(cmd, "source", None) or "") or ALWAYS_ASK.search(cmd.raw)
+        if fastcheck.safety_off() and not serious:
+            if telemetry := getattr(s, "telemetry", None):
+                telemetry.event("check", text=f"no safety look: {describe_command(cmd)} ({verdict.reason})")
+            return True
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space

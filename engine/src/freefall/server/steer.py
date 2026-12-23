@@ -24,7 +24,10 @@ from ..commands import Command, element_name, parse_line, quote
 from ..elements import ACTIONABLE, TEXT_FIELDS
 from ..brain.loop import PLAN_CHANGED
 from ..providers.base import Message
+from . import fastcheck
 
+_GRADING: set[asyncio.Task] = set()  # looks that only measure; nothing waits for them
+READS = 4  # OCR tries per expect
 STEER_VERBS = {"tap", "expect", "hard", "part", "skip"}
 MAX_PLANS = 3  # new plans after the first, per task
 EXPECT_S = 2.0
@@ -224,6 +227,7 @@ class Steering:
     _loading = False
     _seen = None  # the picture the last passed `expect` was read from
     _before_front = None
+    _before_frame = None  # the picture before the last action
     _was_open: set[str] = frozenset()  # open_now() before the last action
     _was_shown: Counter = Counter()  # texts on screen before the last action
     _keys_last = False  # the last action typed or pressed a key
@@ -293,6 +297,7 @@ class Steering:
         )
         f = self.ring.newest()
         self._before_front = f.meta.get("foreground") if f is not None else None
+        self._before_frame = f
 
     # ------------------------------------------------------------- the lines
     async def steer(self, cmd, timing, frame, assessment) -> None:
@@ -451,7 +456,12 @@ class Steering:
         f = self.ring.newest()
         if after is not None and (f is None or f.t <= after):
             f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
-        looking = shown = None
+        looking = shown = reading = read = None
+        fast, reads, times = fastcheck.fast_on() and not gone_how and before is not None, 0, {}
+        did = self._last_did
+        sent_it = did.startswith("press return") or (did.startswith("type ") and did.rstrip('"').endswith("\\n"))
+        # Text only typed stands in its box and proves nothing; other keys are the model's to judge.
+        can_read = fast and self._before_frame is not None and (sent_it or not self._keys_last) and len(want.split()) <= 25
         opened_app, ask_at = not gone_how and self._names_opened(cmd.args["text"]), 0.0
         seen, there, looks = "unsure", "", 0
         try:
@@ -500,6 +510,26 @@ class Steering:
                         proved = before is not None and not any(want in name for name in before)
                     if proved:
                         return self._passed(cmd, timing, "seen in the window", f)
+                if fast and (new := fastcheck.opened(table, place, before)):
+                    times["windows"] = gone
+                    self._log_check(f"new since the last step: {quote(new)}")
+                    self._grade(cmd, "windows", times, f, began)
+                    return self._passed(cmd, timing, "seen in the window (new)", f)
+                if reading is not None and reading.done():
+                    if not reading.cancelled() and reading.exception() is None and reading.result():
+                        times["ocr"] = gone
+                        self._grade(cmd, "ocr", times, read, began)
+                        return self._passed(cmd, timing, "read by OCR", read)
+                    reading = None
+                if (
+                    can_read and reading is None and reads < READS and f is not None and f.t > self._before_frame.t
+                    and (read is None or f.jpeg != read.jpeg) and (gone >= 0.4 or self._quiet_for() >= 0.2)
+                ):
+                    read, reads = f, reads + 1
+                    # Never cancelled: the reader answers one picture at a time.
+                    reading = asyncio.create_task(fastcheck.ocr_shows(want, self._before_frame, f, sent=sent_it))
+                    _GRADING.add(reading)
+                    reading.add_done_callback(_GRADING.discard)
                 if opened_app and gone >= ask_at and self._quiet_for() >= 0.2:
                     ask_at = gone + 0.2
                     if await self._in_front(cmd.args["text"]):
@@ -508,6 +538,7 @@ class Steering:
                     seen, there = looking.result()
                     looking = None
                     if seen == "yes":
+                        self._note_grade(cmd, "ai", {**times, "ai": gone})
                         return self._passed(cmd, timing, "seen in the picture", shown)
                 if looking is None:
                     fresh = shown is None or (f is not None and f.jpeg != shown.jpeg)
@@ -532,8 +563,36 @@ class Steering:
             if looking is not None:
                 looking.cancel()
             self._log("spent", part="checking", s=self.clock.now() - began)
+        self._note_grade(cmd, "nobody", times)
         why = f"expected {quote(cmd.args['text'])}"
         await self.new_plan(cmd, timing, f"{why}, but {there or 'it is not visible'}", unsure=seen == "unsure")
+
+    def _note_grade(self, cmd, by: str, times: dict, late=None, more: str = "") -> None:
+        """One line per check, for engine/scripts/check_times.py."""
+        said = ", ".join(f"{k} {v}" if isinstance(v, str) else f"{k} yes {v:.2f}s" for k, v in times.items())
+        line = f"{cmd.raw} by {by}: {said or 'no yes'}{more}"
+        late(line) if late else self._log("grade", text=line)
+
+    def _grade(self, cmd, by: str, times: dict, frame, began: float) -> None:
+        """What the model would have said about the same picture. Measured
+        in the background: the task goes on without it."""
+        provider, task, did, clock = self.gate.judge_provider, self.task, self._last_did, self.clock
+        late = self.telemetry.later() if hasattr(self.telemetry, "later") else None
+        if late is None:
+            return
+        if provider is None or frame is None:
+            return self._note_grade(cmd, by, times, late)
+        waited = clock.now() - began
+
+        async def run():
+            start = clock.now()
+            seen, there = await look(provider, task=task, did=did, expected=cmd.args["text"], frame=frame)
+            took = f"{seen} {waited + clock.now() - start:.2f}s"
+            self._note_grade(cmd, by, {**times, "ai": took}, late, f" | {there}" if seen != "yes" and there else "")
+
+        job = asyncio.create_task(run())
+        _GRADING.add(job)
+        job.add_done_callback(_GRADING.discard)
 
     def _strong_hints(self) -> list[str]:
         return [h for h in self.hints if h != FAST_HINT] + [STRONG_HINT]

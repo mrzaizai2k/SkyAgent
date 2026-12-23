@@ -290,6 +290,11 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     owner_token = take_owner_token()
     prewarm = os.environ.get("SKYAGENT_WARM") == "1"
+    if os.environ.get("SKYAGENT_FAST_CHECK") == "1":
+        from .ocr import READER
+
+        reader = asyncio.create_task(READER.start())  # ready before the first task
+        reader.add_done_callback(lambda t: print(f"OCR: {'ready' if t.result() else 'off, the model checks'}", flush=True))
     if prewarm:
         from ..point import get_pointer
         from ..planner_choice import choice

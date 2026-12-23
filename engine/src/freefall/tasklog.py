@@ -7,6 +7,8 @@ so a bad run can be read afterwards: logs/2026-12-22_161530_open-zalo.log
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import time
 from pathlib import Path
@@ -45,6 +47,9 @@ class TaskLog:
         self._checks = [0, 0]
         self.line(f"TASK   {title}")
         self.line(f"MODEL  {model}")
+        setup = {k: os.environ.get(f"SKYAGENT_{k}") for k in ("FAST_CHECK", "SAFETY")}
+        if any(setup.values()):
+            self.line("SETUP  " + ", ".join(f"{k.lower()}={v}" for k, v in setup.items()))
 
     def line(self, text: str) -> None:
         if self.path is None:
@@ -56,6 +61,18 @@ class TaskLog:
                 fh.write(f"{at:7.2f}s  {text}\n")
         except OSError:
             self.path = None  # a full disk never stops a task
+
+    def later(self):
+        """A writer for this task's file that still works after the task ended."""
+        path, start = self.path, self._start
+        if path is None:
+            return None
+
+        def write(text: str) -> None:
+            with contextlib.suppress(OSError), path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.monotonic() - start:7.2f}s  GRADE  {redact(text)}\n")
+
+        return write
 
     def _add(self, part: str, s: float) -> None:
         self._spent[part] = self._spent.get(part, 0.0) + s
@@ -84,9 +101,11 @@ class TaskLog:
             text = f["text"]
             if "seen in the picture" in text or "CANCELLED: expected" in text or (text.startswith("safety:")):
                 self._checks[0] += 1
-            elif "seen in the window" in text or "says Windows" in text or "-> safe:" in text:
+            elif "seen in the window" in text or "read by OCR" in text or "says Windows" in text or "-> safe:" in text:
                 self._checks[1] += 1
             self.line(f"CHECK  {text}")
+        elif type_ == "grade":
+            self.line(f"GRADE  {f['text']}")
         elif type_ == "message":
             self.line(f"SAID   part {f['part']}: {f['text']}  ({f.get('how', '')})")
         elif type_ == "task_start":

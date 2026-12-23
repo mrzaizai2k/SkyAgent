@@ -15,6 +15,10 @@ brain)
     fi
     [ -n "$FREEFALL_CODEX_BIN" ] || unset FREEFALL_CODEX_BIN
     [ -z "${FREEFALL_CODEX_BIN:-}" ] || export FREEFALL_CODEX_BIN
+    # Test version: fast checks on, the safety look off. A file test.env next to
+    # the logs can say otherwise (SKYAGENT_FAST_CHECK=0, SKYAGENT_SAFETY=1).
+    [ ! -f test.env ] || . ./test.env
+    export SKYAGENT_FAST_CHECK="${SKYAGENT_FAST_CHECK:-1}" SKYAGENT_SAFETY="${SKYAGENT_SAFETY:-0}"
     export SKYAGENT_WARM=1 SKYAGENT_JUDGE=1 SKYAGENT_STREAM=1
     # The ChatGPT brain; "planner": "claude" in config.json picks the Claude one.
     export SKYAGENT_CLAUDE=claude-code:sonnet SKYAGENT_CLAUDE_STRONG=claude-code:opus
