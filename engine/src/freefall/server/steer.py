@@ -141,25 +141,7 @@ def message_box(table) -> dict | None:
 
 
 def find_named(table, name: str, failed: frozenset = frozenset()) -> tuple[int | None, int]:
-    """(element number, how many matched): see `all_named`."""
-    found = all_named(table, name, failed)
-    return (found[0][0] if len(found) == 1 else None), len(found)
-
-
-def search_or_go(found, typed: bool) -> int | None:
-    """A search box and its button are often both called "Search": the box to
-    type into, or, right after typing, the button. None when that is not it."""
-    from .dispatch import is_search_box  # it imports this module
-
-    boxes = [n for n, el in found if is_search_box({**el, "name": element_name(el)})]
-    others = [n for n, _ in found if n not in boxes]
-    if len(boxes) != 1:
-        return None
-    return boxes[0] if not typed else others[0] if len(others) == 1 else None
-
-
-def all_named(table, name: str, failed: frozenset = frozenset()) -> list[tuple[int, dict]]:
-    """The things with this name. Exact names first, then a name that
+    """(element number, how many matched). Exact names first, then a name that
     starts with it ("Saved Messages, 14:02, hi"). Something in an open menu or
     dialog wins over what is behind it, and the web page over the browser's
     bookmarks. `failed`: places already pressed in vain, taken only when
@@ -184,8 +166,8 @@ def all_named(table, name: str, failed: frozenset = frozenset()) -> list[tuple[i
             found = fewer or found
         found = _outermost(found)
         if found:
-            return found
-    return []
+            return (found[0][0] if len(found) == 1 else None), len(found)
+    return None, 0
 
 
 def _outermost(found):
@@ -343,9 +325,6 @@ class Steering:
                 f, table = f2 or f, table2
                 n, count = find_named(table, name, self._failed)
         self._tapped = None
-        if count > 1:
-            found = all_named(table, name, self._failed)
-            n = search_or_go(found, self._last_did.startswith("type "))
         if n is not None:
             el = table.elements[n]
             self._tapped = (el["x"], el["y"], name)
@@ -363,13 +342,7 @@ class Steering:
                 self._last_did = sub.source
                 return
         if count > 1:
-            where = ", ".join(
-                f"{el['role']} at {el['x'] + el['w'] // 2} {el['y'] + el['h'] // 2}" for _, el in found[:4]
-            )
-            await self.new_plan(
-                cmd, timing, f"{count} things on the screen are named {quote(name)} ({where}): "
-                "use click X Y or #N for the right one, not tap"
-            )
+            await self.new_plan(cmd, timing, f"{count} things on the screen are named {quote(name)}: say which one")
             return
         if self.pointer is not None:
             self._log_check(f"tap {quote(name)} -> not in Windows' list, Dexter looks for it")
@@ -770,10 +743,6 @@ FAST_HINT = (
     'You are the fast model. If the task needs careful thinking, has many parts, deletes, pays or changes accounts, '
     'or you are not sure how to do it, write only hard "why" as your first line and a stronger model takes over. '
     "Otherwise start with the steps at once."
-)
-WRITE_FIRST = (
-    "Speed rule: do not think before you write, and never explain. Write the first command line at once; the user is "
-    "watching. Then write every other step you can already name."
 )
 STRONG_HINT = (
     "You are the stronger model, called because this task is hard or the last plan failed. Think about the whole "

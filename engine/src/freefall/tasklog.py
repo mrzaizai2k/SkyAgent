@@ -47,9 +47,9 @@ class TaskLog:
         self._checks = [0, 0]
         self.line(f"TASK   {title}")
         self.line(f"MODEL  {model}")
-        setup = {k: os.environ.get(f"SKYAGENT_{k}") for k in ("FAST_CHECK", "SAFETY", "WRITE_FIRST")}
+        setup = {k: os.environ.get(f"SKYAGENT_{k}") for k in ("FAST_CHECK", "SAFETY")}
         if any(setup.values()):
-            self.line("SETUP  " + ", ".join(f"{k.lower()}={v}" for k, v in setup.items() if v))
+            self.line("SETUP  " + ", ".join(f"{k.lower()}={v}" for k, v in setup.items()))
 
     def line(self, text: str) -> None:
         if self.path is None:
