@@ -1,0 +1,12 @@
+[
+ {"id":1,"lang":"mixed","say":"Mở Facebook rồi search Hà Nội","want":["open facebook","search hà nội facebook"]},
+ {"id":2,"lang":"mixed","say":"Open Zalo and nhắn cho Ngân là tối nay đi ăn","want":["open zalo","nhắn cho ngân là tối nay đi ăn"]},
+ {"id":3,"lang":"mixed","say":"Mở Teams rồi check message trong FA AI","want":["open teams","check message trong fa ai"]},
+ {"id":4,"lang":"mixed","say":"Vào Shopee tìm wireless mouse giá rẻ","want":["vào shopee tìm wireless mouse giá rẻ"]},
+ {"id":5,"lang":"en","say":"Hello OK can you open YouTube and then search for lofi music","want":["open youtube","search lofi music youtube"]},
+ {"id":6,"lang":"en","say":"Close Teams and then open my download folder","want":["close teams","open download"]},
+ {"id":7,"lang":"en","say":"Turn the volume down a bit","want":["turn the volume down a bit"]},
+ {"id":8,"lang":"vi","say":"Mở YouTube rồi tìm nhạc chill Việt Nam","want":["open youtube","search nhạc chill việt nam youtube"]},
+ {"id":9,"lang":"vi","say":"Đóng Zalo giúp tôi","want":["đóng zalo"]},
+ {"id":10,"lang":"vi","say":"Khoan đã, đổi sang thứ sáu","want":["đổi sang thứ sáu"]}
+]

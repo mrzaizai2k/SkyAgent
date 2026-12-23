@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>SkyAgent voice test</title>
+<style>:root{color-scheme:dark}body{max-width:680px;margin:40px auto;padding:0 20px;font:16px/1.5 'Segoe UI',sans-serif;background:#18191e;color:#eee}
+h1{font-size:22px}p{color:#bbb}ol{padding:0;list-style:none}li{display:flex;gap:14px;align-items:center;padding:12px 0;border-top:1px solid #33353d}li>span{flex:1}
+button{min-width:96px;padding:8px 12px;border:1px solid #555;border-radius:8px;background:#26282f;color:#fff;font:inherit;cursor:pointer}button:hover{background:#343740}
+button.on{background:#b3382c;border-color:#b3382c}button.ok{border-color:#5fbf7f;color:#a9e5b5}button:focus-visible{outline:2px solid #ffae80}#m{min-height:24px;color:#ffc9a8}</style>
+<h1>Say these 10 sentences</h1><p>Press Record, speak at your normal speed, then press Stop. Press again to redo one. Recordings stay on this PC until the test sends them to Gemini.</p>
+<p id="m" role="status"></p><ol id="l"></ol>
+<script>/*DATA*/
+const m=document.getElementById("m"),l=document.getElementById("l");let now=null,ctx,mic;const done=new Set(DONE);
+const say=t=>m.textContent=t;
+async function start(id,b){
+ try{mic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
+ catch(e){return say("The microphone did not open: "+e.message)}
+ ctx=new AudioContext({sampleRate:16000});
+ const code="registerProcessor('p',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0].slice());return true}})";
+ await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:"text/javascript"})));
+ const n=new AudioWorkletNode(ctx,"p"),parts=[];n.port.onmessage=e=>parts.push(e.data);ctx.createMediaStreamSource(mic).connect(n);n.connect(ctx.destination);
+ now={id,b,parts};b.className="on";b.textContent="Stop";say("Recording sentence "+id+"…");
+}
+async function stop(){
+ const {id,b,parts}=now;now=null;await new Promise(r=>setTimeout(r,300));mic.getTracks().forEach(t=>t.stop());await ctx.close();
+ const f=new Int16Array(parts.reduce((a,p)=>a+p.length,0));let i=0,max=0;for(const p of parts)for(const x of p){max=Math.max(max,Math.abs(x));f[i++]=Math.max(-1,Math.min(1,x))*32767}
+ b.className="";b.textContent="Record";
+ if(max<.01)return say("That one was silent. Check which microphone Windows uses, then try again.");
+ const r=await fetch(id,{method:"POST",body:f.buffer}).catch(()=>null);
+ if(!r||!r.ok)return say("That one was not saved (too short or too long?). Try again.");
+ done.add(id);b.className="ok";b.textContent="Redo";say(done.size===S.length?"All 10 are saved. You can close this page.":done.size+" of 10 saved.");
+}
+for(const s of S){const li=document.createElement("li"),t=document.createElement("span"),b=document.createElement("button");t.textContent=s.id+". "+s.say;
+ b.textContent=done.has(s.id)?"Redo":"Record";b.className=done.has(s.id)?"ok":"";b.setAttribute("aria-label","Record sentence "+s.id);
+ b.onclick=()=>now?(now.b===b?stop():say("Stop the other recording first.")):start(s.id,b);li.append(t,b);l.append(li)}
+</script></html>
