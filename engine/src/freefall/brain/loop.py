@@ -24,6 +24,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
+from .phrases import Phrases, is_correction
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -127,7 +128,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "close", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -506,6 +507,9 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
+        self.phrases = Phrases()  # what the user said, one by one
+        self.early_phrases: list[str] = []  # said before the first plan
+        self._asked_at = 0
         self._last_dispatch_t: float | None = None
         self._own_interrupt = False  # the last interrupt was a changed plan or a refused line
         self._nothing_sent = False  # the last acting line was refused before anything was posted
@@ -598,19 +602,25 @@ class Brain:
         self._log("interrupt", reason=reason)
 
     def add_message(self, text: str) -> None:
-        """The user typed more while the task runs: the steps planned so far
-        are cancelled, and the next plan starts from the current screen with
-        the message, which wins where it differs from the task."""
+        """The user said more while the task runs. It waits for what was said
+        before it; a correction stops the running steps for a new plan."""
         text = " ".join(text.split())[:500]
         if not text:
             return
-        self.task = f"{self.task}\n(The user added while you worked: {text})"
-        self.feedback.append(
-            f"The user added while you worked: {text!r}. It wins over the original task where they differ. "
-            "Look at the current screen and continue from there."
-        )
-        self._message_interrupt = True
-        self.interrupt("message")
+        n = self.phrases.add(text)
+        self.phrases_changed()
+        self._log("message", part=n, text=text)
+        if is_correction(text):
+            self.feedback.append(
+                f"The user just said part {n}: {text!r}. If it corrects or cancels a part that is not done yet, "
+                f'write skip for that part first. If what it corrects is already done, it is simply the next thing to do. '
+                "Look at the current screen and continue from there."
+            )
+            self._message_interrupt = True
+            self.interrupt("message")
+
+    def phrases_changed(self) -> None:
+        self.task = self.phrases.prompt()
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -1532,7 +1542,8 @@ class Brain:
             # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
-            if res.error is None:
+            # Windows itself reports a closed app gone (it may have been minimized).
+            if res.error is None and cmd.verb != "close":
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
@@ -2480,7 +2491,10 @@ class Brain:
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
-        self.task = task
+        self.phrases = Phrases(task)
+        for text in self.early_phrases:
+            self.phrases.add(text)
+        self.phrases_changed()
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2563,7 +2577,7 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                if p is not None and p >= self.cfg.early_done_threshold and not self.phrases.waiting():
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
@@ -2638,6 +2652,10 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self._done_summary is None and self._asked() and self.phrases.waiting() and self._asked_at != len(self.phrases.items):
+                self._asked_at = len(self.phrases.items)  # once per answer
+                self.feedback.append("The user said more meanwhile: it may answer your question. Go on.")
+                continue
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -2645,6 +2663,14 @@ class Brain:
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
+            if self._done_summary is not None and (left := self.phrases.waiting()) and turn < self.cfg.max_turns:
+                self._done_summary = None
+                await self._settle()
+                self.feedback.append(
+                    f"done was not accepted: part {left[0]} ({self.phrases.items[left[0] - 1].text!r}) is not done. "
+                    f"Do it now, starting with the line part {left[0]}."
+                )
+                continue
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
@@ -2698,6 +2724,8 @@ class Brain:
                         f"(the latest screenshot does not show the claimed effect; {why})"
                     )
                     break
+                self.phrases.finish()
+                self.phrases_changed()
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.

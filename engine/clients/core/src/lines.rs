@@ -86,6 +86,11 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// Ask an app's own windows to close, by the app's name. Posts no input
+    /// events, but it acts.
+    Close {
+        target: String,
+    },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
@@ -325,15 +330,15 @@ pub fn parse(line: &str) -> Result<Line, String> {
             ms if (0..=MAX_WAIT_MS as i64).contains(&ms) => Line::Wait { ms: ms as u64 },
             _ => return Err("wait out of range".into()),
         },
-        "open" => {
+        "open" | "close" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()
                 || target.chars().count() > MAX_OPEN_CHARS
                 || target.chars().any(char::is_control)
             {
-                return Err("open needs an app or folder name".into());
+                return Err(format!("{verb} needs an app or folder name"));
             }
-            Line::Open { target }
+            if verb == "open" { Line::Open { target } } else { Line::Close { target } }
         }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
@@ -474,6 +479,10 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+        let close = parse(r#"close "Zalo""#).unwrap();
+        assert_eq!(close, Line::Close { target: "Zalo".into() });
+        assert!(close.posts_input(), "close acts too");
+        assert!(parse(r#"close """#).is_err());
     }
 
     #[test]

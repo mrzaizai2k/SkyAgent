@@ -87,6 +87,37 @@ pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, Stri
     })
 }
 
+/// Replace the part of `img` under `hole` (both global pixels, `img` starting
+/// at `origin`) with what the windows behind it show, bottom layer first;
+/// plain grey where none is known.
+pub fn fill(img: &mut Bgra, origin: [f64; 2], hole: [f64; 4], behind: &[Layer]) {
+    let local = [hole[0] - origin[0], hole[1] - origin[1], hole[2], hole[3]];
+    let Some([x, y, w, h]) = clamp_rect(local, img.width, img.height) else {
+        return;
+    };
+    let area = [origin[0] + x as f64, origin[1] + y as f64, w as f64, h as f64];
+    let mut patch = composite(area, behind);
+    let known = |gx: f64, gy: f64| {
+        behind.iter().any(|l| {
+            let (ix, iy) = (gx - l.origin[0], gy - l.origin[1]);
+            ix >= 0.0 && iy >= 0.0 && ix < l.image.width as f64 && iy < l.image.height as f64
+        })
+    };
+    for row in 0..h {
+        let from = (row * w) as usize * 4;
+        let to = ((y + row) as usize * img.width as usize + x as usize) * 4;
+        let line = &mut patch.data[from..from + w as usize * 4];
+        if behind.is_empty() || !known(area[0], area[1] + row as f64) || !known(area[0] + w as f64 - 1.0, area[1] + row as f64) {
+            for (i, px) in line.chunks_exact_mut(4).enumerate() {
+                if !known(area[0] + i as f64, area[1] + row as f64) {
+                    px.copy_from_slice(&[128, 128, 128, 255]);
+                }
+            }
+        }
+        img.data[to..to + line.len()].copy_from_slice(line);
+    }
+}
+
 /// One captured window of the target: its pixels and where they sit
 /// (global pixels, top-left), and the parts of it the plan keeps.
 pub struct Layer<'a> {
@@ -230,6 +261,20 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_own_window_is_replaced_by_what_is_behind_it() {
+        let paint = |w: u32, h: u32, v: u8| Bgra { width: w, height: h, data: [v, v, v, 255].repeat((w * h) as usize) };
+        let mut screen = paint(10, 10, 9);
+        let behind = paint(4, 10, 50); // covers global x 100..104 only
+        let layer = Layer { image: &behind, origin: [100.0, 200.0], keep: [100.0, 200.0, 4.0, 10.0] };
+        fill(&mut screen, [100.0, 200.0], [102.0, 203.0, 4.0, 2.0], &[layer]);
+        let at = |x: usize, y: usize| screen.data[(y * 10 + x) * 4];
+        assert_eq!((at(2, 3), at(3, 4)), (50, 50), "the window behind");
+        assert_eq!((at(4, 3), at(5, 4)), (128, 128), "nothing known there");
+        assert_eq!((at(1, 3), at(6, 3), at(2, 2), at(2, 5)), (9, 9, 9, 9), "the rest is untouched");
+        fill(&mut screen, [100.0, 200.0], [500.0, 500.0, 4.0, 2.0], &[]);
+    }
 
     #[test]
     fn capture_in_session_zero_names_the_session_not_the_windows_version() {

@@ -63,12 +63,15 @@ VERBS = {
     "point",
     "focus",
     "open",
+    "close",
     "ink",
     "copy",
     # Answered by the brain, never sent to the client (server/steer.py).
     "tap",
     "expect",
     "hard",
+    "part",
+    "skip",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -89,7 +92,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -112,7 +115,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 MAX_EXPECT_S = 90  # expect "summary" 60: the longest an answer is waited for
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "tap", "expect", "hard"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "tap", "expect", "hard"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
@@ -422,6 +425,10 @@ def parse_line(
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
 
+    if verb in {"part", "skip"}:
+        if not (m := re.match(r"^#?(\d{1,2})\b[\s:]*(.*)$", rest, re.S)):
+            return None
+        return Command(verb, {"n": int(m[1]), "text": _unquote(m[2])[:200]}, raw, index)
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
         if not quoted and m.group(1)[0].isupper():
@@ -449,6 +456,8 @@ def parse_line(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
+        if verb == "close" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+            return bad(f"close needs an app name (1-{MAX_OPEN_CHARS} printable chars)")
         return Command(verb, {"text": text} | ({"s": within} if within else {}) | ({"gone": gone} if gone else {}), raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

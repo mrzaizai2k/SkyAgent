@@ -82,6 +82,8 @@ class TaskLog:
             elif "seen in the window" in text or "says Windows" in text or "-> safe:" in text:
                 self._checks[1] += 1
             self.line(f"CHECK  {text}")
+        elif type_ == "message":
+            self.line(f"SAID   part {f['part']}: {f['text']}")
         elif type_ == "task_start":
             if f.get("instant"):
                 self.line(f"INSTANT {f['instant']} (no AI)")

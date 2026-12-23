@@ -34,16 +34,33 @@ use super::probe;
 use freefall_client_core::plan::Mapping;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect, WindowFromPoint,
 };
 
+/// The app the task works in: the window in front or, while the user types in
+/// our bar, the one behind it. Only for looking; see [`keyboard_window`].
 pub(super) fn foreground() -> Option<Foreground> {
+    // SAFETY: a plain read.
+    let h = unsafe { GetForegroundWindow() };
+    if super::input::our_window(h) {
+        return super::open::behind_our_bar().and_then(describe);
+    }
+    describe(h)
+}
+
+/// The app that would get keys now: None while our bar has the keyboard.
+pub(super) fn keyboard_window() -> Option<Foreground> {
+    // SAFETY: a plain read.
+    let h = unsafe { GetForegroundWindow() };
+    if super::input::our_window(h) { None } else { describe(h) }
+}
+
+fn describe(h: HWND) -> Option<Foreground> {
     // SAFETY: read-only HWND queries. Resolve the hosted Store process as well.
     unsafe {
-        let h = GetForegroundWindow();
-        if h.0.is_null() || super::input::our_window(h) {
+        if h.0.is_null() {
             return None;
         }
         // The taskbar takes over for a moment when a window closes or hides:
@@ -369,10 +386,12 @@ impl Accessibility for WinAx {
     fn unobstructed(&self, f: Foreground, x: f64, y: f64) -> bool {
         // SAFETY: read the actual top-level window at the destination.
         unsafe {
-            let hit = WindowFromPoint(POINT {
+            let point = POINT {
                 x: x.floor() as i32,
                 y: y.floor() as i32,
-            });
+            };
+            super::input::step_aside(point);
+            let hit = WindowFromPoint(point);
             GetAncestor(hit, GA_ROOT).0 as isize == f.window && foreground() == Some(f)
         }
     }

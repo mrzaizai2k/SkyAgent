@@ -1,6 +1,8 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
+import json
 import math
 import os
 import re
@@ -15,7 +17,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line, quote
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -106,6 +108,12 @@ def _alike(a: bytes, b: bytes) -> tuple[bool, str]:
     shift = median(diff)
     left = fmean(abs(d - shift) for d in diff)
     return abs(shift) <= SAME_SHIFT and left <= SAME_NOISE, f"shift {shift:.0f}, difference {left:.1f}"
+
+
+def is_search_box(el) -> bool:
+    """A box where new text replaces the old: a search field or a combo box."""
+    role, name = el.get("role"), str(el.get("name") or "")
+    return role == "combobox" or (role == "field" and bool(re.search(r"\b(search|find|tìm)\b", name, re.I)))
 
 
 def stale(cmd, frame, latest, now) -> str:
@@ -277,18 +285,30 @@ class WireGate(SafetyGate):
         # taken: the first step of a plan is judged on the screen as it is,
         # with no 2 s wait for a picture that would show the same thing.
         acted = getattr(s, "acted_t", None)
-        if seen is not None and acted is not None and seen.t <= acted:
-            await s.ring.wait_for(lambda f: f.seq > seen.seq, 2)
+        # An app takes a moment to draw what was just typed or pasted.
+        if seen is not None and acted is not None and seen.t <= acted + DRAWN_S:
+            left = max(0.0, acted + DRAWN_S - s.clock.now())
+            await s.ring.wait_for(lambda f: f.t > acted + DRAWN_S, left + 0.3)
         task = s.tasks.get(s.current) if s.current else None
-        judged = await judge(
-            self.judge_provider,
-            task=task.title if task else "",
-            step=step,
-            reason=verdict.reason,
-            frame=s.ring.newest(),
-            taught=store.rules_text() if (store := s.learned()) else "",
-            before=next((q for q, _, user in reversed(s.history) if user), "") if getattr(s, "follows_up", False) else "",
-        )
+        for again in (True, False):
+            frame = s.ring.newest()
+            judged = await judge(
+                self.judge_provider,
+                task=self.said() or (task.title if task else ""),
+                step=step,
+                reason=verdict.reason,
+                frame=frame,
+                taught=store.rules_text() if (store := s.learned()) else "",
+                before=next((q for q, _, user in reversed(s.history) if user), "")
+                if getattr(s, "follows_up", False)
+                else "",
+            )
+            # Refused on a picture from right after an action, and the screen
+            # changed since: the app was still drawing, so look once more.
+            now = s.ring.newest()
+            early = acted is not None and frame is not None and frame.t - acted < 1.5
+            if judged.verdict == "ok" or not (again and early and now is not None and now.jpeg != frame.jpeg):
+                break
         if telemetry := getattr(s, "telemetry", None):
             telemetry.event("check", text=f"safety: {step} -> {judged.verdict}: {judged.say} (why: {verdict.reason})")
         return judged
@@ -321,7 +341,10 @@ class WireGate(SafetyGate):
                 if looked.verdict == "ok":
                     await s.label("Working")
                     return True
-                if looked.verdict == "wrong_target" and self.redirects < MAX_REDIRECTS:
+                # Not run in both cases. The planner gets the reason and can put
+                # it right; the user is asked when that does not help.
+                fixable = looked.verdict == "wrong_target" or (looked.verdict == "unsure" and looked.say)
+                if fixable and self.redirects < MAX_REDIRECTS:
                     self.redirects += 1
                     self.redirect = looked.say or "it would act in the wrong place"
                     await s.label("Working")
@@ -526,7 +549,7 @@ class WireSink(Executor):
                 self.refused(cmd, "Windows: another window is in front, or something covers the target")
             return ExecResult(cmd, error=error)
         if cmd.verb in MUTATING:
-            acked = s.clock.now()
+            acked = s.acted_t = s.clock.now()  # typing takes a while: a picture from the middle of it is old
             s.acted.append((acked, cmd.verb, cmd.raw))
             s.action_times.append(
                 dict(
@@ -567,13 +590,19 @@ OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
 # `row "Mom: did you delete it?"`: content with a sentence for a name, not a control.
 CONTENT_TARGET = re.compile(r'(?:row|cell|text|statictext) "(?:\S+\s+){4,}', re.I)
-MAX_REDIRECTS = 2  # wrong places corrected per task before the user is asked
+DRAWN_S = 0.4  # after an action, before the judge's picture
+MAX_REDIRECTS = 3  # wrong places corrected per task before the user is asked
 
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
+    "close_not_found": "no installed app has that name. close takes the app's own name, not a page, chat or tab in it. "
+    "Do not try close again for it: when its window is the one in front, write press alt+f4.",
+    "close_not_open": "that app has no open window, so there is nothing to close.",
+    "close_still_open": "the app was asked to close but still has a window open: it may be asking whether to save. "
+    "Never choose Save or Don't save for the user: if it asks that, tell the user with say.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -582,6 +611,7 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+CLIENT_SAID = ("open_not_found", "close_not_found", "close_not_open", "close_still_open")
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 MAX_MISSES = 5  # the same where each one leads to a new plan
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -600,7 +630,7 @@ def recoverable(error, mode):
         return None
     code = error.split(":")[0].strip()
     # Drive too for a name that matched nothing: nothing was opened or posted.
-    if mode not in ("background", "dry-run") and not (mode == "drive" and code == "open_not_found"):
+    if mode not in ("background", "dry-run") and not (mode == "drive" and code in CLIENT_SAID):
         return None
     return RECOVERY_HINTS.get(code)
 
@@ -624,7 +654,16 @@ class SessionBrain(Steering, Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.gate.said = lambda: " ".join([self.task or "", *self.transcript])
             self.executor.releasing = lambda: self._releasing
+
+    def phrases_changed(self) -> None:
+        """Every phrase and how far it is, shown in the bar."""
+        super().phrases_changed()
+        s = self.executor.s
+        if s.owner:
+            rows = json.dumps(self.phrases.rows(), ensure_ascii=False)
+            self._telling = asyncio.ensure_future(s.emit("computer.label.updated", label="phrases " + rows))
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -715,6 +754,19 @@ class SessionBrain(Steering, Brain):
         now = self.clock.now()
         await self._dispatch(sub, ActionTiming(timing.turn, cmd.index, line, line_start_t=now, line_done_t=now), f)
 
+    async def _select_all_in(self, cmd, timing):
+        """Click the box and select what is in it. The same text as a plain
+        `type`, which then replaces the selection."""
+        await self._click_on(cmd.args["element"], cmd, timing)
+        if self._stopping() or self._refused_turn:
+            return None
+        f = self.ring.newest()
+        now = self.clock.now()
+        keys = parse_line("press ctrl+a", width=f.width, height=f.height)
+        await self._dispatch(keys, ActionTiming(timing.turn, cmd.index, keys.raw, line_start_t=now, line_done_t=now), f)
+        plain = parse_line(f"type {quote(cmd.args['text'])}", width=f.width, height=f.height, index=cmd.index)
+        return plain if isinstance(plain, Command) else None
+
     async def _into_message_box(self, cmd, timing):
         """Text typed while nothing has the keyboard is lost. When Windows says
         no box is selected and the window has one message box, click it first."""
@@ -792,7 +844,14 @@ class SessionBrain(Steering, Brain):
                 "If the result is visible in the right place, reply with done alone; otherwise continue."
             )
             return
-        if cmd.verb == "type" and self.steering and cmd.args.get("el") is None:
+        if self.steering and cmd.verb == "el_type" and is_search_box(cmd.args["element"]):
+            # The last search is still in it: a new one replaces it.
+            replacing = await self._select_all_in(cmd, timing)
+            if self._stopping() or self._refused_turn or replacing is None:
+                self._not_run(cmd)
+                return
+            cmd = replacing
+        elif cmd.verb == "type" and self.steering and cmd.args.get("el") is None:
             await self._into_message_box(cmd, timing)
             if self._stopping() or self._refused_turn:
                 self._not_run(cmd)
@@ -891,7 +950,7 @@ class SessionBrain(Steering, Brain):
                 # Aimed at the wrong place: not run, and the planner corrects it.
                 self.gate.redirect = ""
                 self.feedback.append(
-                    f"{cmd.raw} did NOT run, because it was aimed at the wrong place: {redirect} "
+                    f"{cmd.raw} did NOT run. The check before it said: {redirect} "
                     "Nothing was sent. Clear any text you typed there, go to the right place, "
                     "check its name on the screen, then try again."
                 )

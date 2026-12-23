@@ -3,28 +3,34 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box}
-body{margin:0;height:100vh;overflow:hidden;color:#f7f3ee;background:#232428;font:14px 'Segoe UI'}
-form{display:flex;align-items:center;gap:10px;height:52px;padding:0 10px 0 14px}
-svg{width:20px;flex:none;fill:#ffae80;cursor:grab}
-input,#step{flex:1;min-width:0;font:inherit;color:inherit}
-input{border:0;background:none;outline:none;height:100%}
-input::placeholder{color:#a3a3ad}
-#step{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-time{font:12px Consolas;color:#a3a3ad}
-button{flex:none;width:30px;height:30px;border:0;border-radius:50%;display:grid;place-items:center;font:14px 'Segoe UI';color:#a3a3ad;background:none;cursor:pointer}
-button:hover{background:#383a41;color:white}
+html{background:transparent}
+body{margin:0;height:100vh;overflow:hidden;color:#fff;font:14px 'Segoe UI';text-shadow:0 1px 2px rgba(0,0,0,.8);cursor:grab;user-select:none}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:rgba(24,25,30,.72);border:1px solid rgba(255,255,255,.22);border-radius:12px}
+form{display:flex;align-items:center;gap:10px;height:50px;padding:0 10px 0 14px}
+svg{width:20px;flex:none;fill:#ffae80}
+input{flex:1;min-width:0;font:inherit;color:inherit;border:0;background:none;outline:none;height:100%;cursor:text;text-shadow:inherit}
+input::placeholder{color:#d4d4dc}
+time{font:12px Consolas;color:#d4d4dc}
+button{flex:none;width:30px;height:30px;border:0;border-radius:50%;display:grid;place-items:center;font:14px 'Segoe UI';color:#e4e4ea;background:none;cursor:pointer}
+button:hover{background:rgba(255,255,255,.2);color:white}
 #stop{background:#f7f3ee}#stop::before{content:"";width:11px;height:11px;border-radius:2px;background:#232428}#stop:hover{background:white}
-#msg{margin:0;padding:0 16px 8px;max-height:62px;overflow:auto;font-size:12.5px;line-height:1.4;color:#d5d3da;overflow-wrap:anywhere}
-.busy #hide,:not(.busy)>form>#step,:not(.busy)>form>#stop{display:none}
-.busy #step{flex:1.4}.busy #task{flex:1;border-left:1px solid #383a41;padding-left:10px}
+#list{margin:0;padding:0 14px;list-style:none;max-height:88px;overflow:hidden;font-size:12.5px;line-height:22px}
+#list li{display:flex;gap:8px;white-space:nowrap}
+#list li>b{flex:none;width:12px;font-weight:400;text-align:center}
+#list li>span{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+#list li>i{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:right;font-style:normal;color:#ffc9a8}
+.now>span{font-weight:600}.waiting,.hearing{color:#dcdce4}.done{color:#a9e5b5}.skipped{color:#bdbdc6}.skipped>span{text-decoration:line-through}.hearing>span{font-style:italic}
+#msg{margin:0;padding:2px 16px 8px;max-height:64px;overflow:auto;font-size:12.5px;line-height:1.4;overflow-wrap:anywhere}
+#msg:empty,.busy #hide,body:not(.busy) #stop{display:none}
 </style>
 <body>
 <form id="form">
-<svg id="grip" viewBox="0 0 64 64"><path d="M7 30 56 9 39 55 30 36 46 19 24 33Z"/></svg>
+<svg viewBox="0 0 64 64"><path d="M7 30 56 9 39 55 30 36 46 19 24 33Z"/></svg>
 <input id="task" maxlength="300" autofocus autocomplete="off" spellcheck="false" placeholder="Control computer" aria-label="Task">
-<span id="step" role="status"></span><time id="timer"></time>
+<time id="timer"></time>
 <button type="button" id="stop" aria-label="Stop" title="Stop"></button>
 <button type="button" id="hide" aria-label="Hide" title="Hide">✕</button>
 </form>
+<ul id="list" role="status"></ul>
 <p id="msg"></p>
 <script src="app.js"></script></body></html>

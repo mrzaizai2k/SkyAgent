@@ -25,7 +25,7 @@ from ..elements import ACTIONABLE, TEXT_FIELDS
 from ..brain.loop import PLAN_CHANGED
 from ..providers.base import Message
 
-STEER_VERBS = {"tap", "expect", "hard"}
+STEER_VERBS = {"tap", "expect", "hard", "part", "skip"}
 MAX_PLANS = 3  # new plans after the first, per task
 EXPECT_S = 2.0
 LOADING_S = 6.0  # after open, or a line that may load an app or page
@@ -271,7 +271,8 @@ class Steering:
 
     def note_ran(self, cmd) -> None:
         """An acting line ran: what follows was planned before its effect."""
-        self._unchecked = True
+        # A closed app is gone: Windows said so, nobody has to look.
+        self._unchecked = self._unchecked or cmd.verb != "close"
         self._last_did = cmd.raw
         self._keys_last = cmd.verb in ("type", "press") and cmd.args.get("el") is None
         if cmd.verb == "type" and self._placed:
@@ -300,7 +301,7 @@ class Steering:
             self._not_run(cmd)
             return
         self._turn_verbs.add(cmd.verb)
-        await {"tap": self._tap, "expect": self._expect, "hard": self._hard}[cmd.verb](cmd, timing, frame)
+        await {"tap": self._tap, "expect": self._expect, "hard": self._hard, "part": self._part, "skip": self._part}[cmd.verb](cmd, timing, frame)
 
     async def _tap(self, cmd, timing, frame) -> None:
         name = cmd.args["text"]
@@ -413,6 +414,17 @@ class Steering:
             el["role"] in CONTROLS and _norm(element_name(el)) == want for el in table.elements.values()
         )
 
+    def _names_opened(self, want: str) -> bool:
+        """`expect` right after `open`, naming that same app: Windows knows."""
+        app = set(_plain(self._last_did.removeprefix("open "))) if self._last_did.startswith("open ") else set()
+        name = set(_plain(want))
+        return bool(name and app) and (name <= app or app <= name)
+
+    async def _in_front(self, name: str) -> bool:
+        """A program (never a page or a chat) of that name has the front window."""
+        state = await self.executor.s.app_state(name)
+        return bool(state and state.get("known") and state.get("running") and state["windows"] and state.get("front"))
+
     async def _expect(self, cmd, timing, frame) -> None:
         """Windows' own names first, as they arrive. The model looks at the
         picture as soon as it rests, and again when it changed after a "no"."""
@@ -439,6 +451,7 @@ class Steering:
         if after is not None and (f is None or f.t <= after):
             f = await self.ring.wait_for(lambda x: x.t > after, 1.5) or self.ring.newest()
         looking = shown = None
+        opened_app, ask_at = not gone_how and self._names_opened(cmd.args["text"]), 0.0
         seen, there, looks = "unsure", "", 0
         try:
             while True:
@@ -477,6 +490,10 @@ class Steering:
                         proved = before is not None and not any(want in name for name in before)
                     if proved:
                         return self._passed(cmd, timing, "seen in the window", f)
+                if opened_app and gone >= ask_at and self._quiet_for() >= 0.2:
+                    ask_at = gone + 0.2
+                    if await self._in_front(cmd.args["text"]):
+                        return self._passed(cmd, timing, "open and in front, says Windows", f)
                 if looking is not None and looking.done():
                     seen, there = looking.result()
                     looking = None
@@ -519,6 +536,19 @@ class Steering:
         self._seen = frame
         self._log_check(f"{cmd.raw} -> {how}")
         self._steered(cmd, timing, "yes")
+
+    async def _part(self, cmd, timing, frame) -> None:
+        """`part 3`: parts 1 and 2 are finished. `skip 1`: a later one replaced it."""
+        n = cmd.args["n"]
+        why = self.phrases.start(n) if cmd.verb == "part" else self.phrases.skip(n)
+        if why is None:
+            self.plans = 0 if cmd.verb == "part" else self.plans
+            self.phrases_changed()
+            return self._steered(cmd, timing, "ok")
+        self._steered(cmd, timing, "no: " + why)
+        self._end_plan("plan changed")
+        self._log_check(f"{cmd.raw} refused: {why}")
+        self.feedback.append(f"{cmd.raw} was refused: {why}. The lines after it did NOT run. Do the parts in order.")
 
     async def _hard(self, cmd, timing, frame) -> None:
         if self.strong is None:
@@ -580,8 +610,17 @@ STEER_PROMPT = """
 Lines that keep your plan and the screen in step:
 tap "Saved Messages"      (press the button, link, chat, tab or field with that visible name, on the screen as it is when the line runs)
 expect "Saved Messages"   (wait until that is open or visible in the right place; if it is not, the rest of your plan is cancelled and you plan again)
+close "Teams"             (asks every window of that app to close, as its X button does, and waits until they are gone; the app may stay in the tray)
 expect "Teams" closed     (Windows itself checks that this app has no open window left; expect "Teams" quit also checks that it is not running in the system tray)
-- After closing or quitting an app, always write one of these two and then done, in the same reply. Write the app's name exactly. Closing a window is "closed"; choosing Quit in the tray menu is "quit".
+- To close an app use close, never alt+f4 or its X: those can hit another window. close already checks that it worked. A page or a browser tab is not an app: close a tab with ctrl+w.
+- To quit an app from the system tray: click the arrow that shows hidden icons and end your reply there. The icons carry no names, so find the app's icon in the next screenshot and right-click it (click X Y right); a left click opens the app again. Then tap its quit item, with no expect in between.
+- After choosing Quit in the tray menu, write expect "Teams" quit and then done, in the same reply. Write the app's name exactly.
+- The user's names may have typos. Every word of a name counts: when a longer name on screen fits all the words, even misspelled, it is that one and not a shorter name that leaves a word out.
+- The user often speaks: words may be misheard (dock for doc, dog for doc, thread for Threads), with fillers and changes of mind. Read what they mean from the task and the screen. Words that make no sense in English are often a Vietnamese name, a place or a brand written as it sounds (sigh gone is Sài Gòn, da nung is Đà Nẵng, tick talk is TikTok): work out the real name and use that, spelled properly, in searches and in what you type.
+- When the task lists parts, do them one after another. Before the first line of part 2 write the line part 2: it says part 1 is finished, and it is refused while an earlier part is not done. Then part 3, and so on. If a later part replaces one that is not done yet, write skip 1 "replaced by 2" and do not do it. Close things only when their part comes. Write done only after the last part.
+- A new folder or a rename opens a small box with the old name selected: type the new name and \\n in one type line, without #N, which would add to the old name.
+- "it", "that", "no wait, Friday" are about what you did in this conversation. When that thing was never made or found, do not pick something similar the user already had, and never change or delete an item of theirs that they did not name: write say "..." with what is missing and end your reply.
+- The user's words are the plan: do their steps, in their order, and add none of your own. Stop when the last one is done.
 - Write every step you can already name in one reply, not one step per reply. Each line runs as soon as you finish it.
 - #N and X Y are only valid for the current screenshot. After a line that changes the screen, use tap "name", keys and type.
 - Never write wait: tap and expect already wait for the screen. For an answer or a page that takes long, write the seconds: expect "summary shown" 60

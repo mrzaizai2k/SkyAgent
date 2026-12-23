@@ -133,6 +133,8 @@ struct Stream {
     session: GraphicsCaptureSession,
     size: SizeInt32,
     last: Option<Bgra>,
+    /// How long the first frame may take.
+    wait: Duration,
 }
 
 impl Stream {
@@ -147,6 +149,7 @@ impl Stream {
             session,
             size,
             last: None,
+            wait: FIRST_FRAME_WAIT,
         })
     }
 
@@ -156,7 +159,7 @@ impl Stream {
     fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
         let deadline = Instant::now()
             + if self.last.is_none() {
-                FIRST_FRAME_WAIT
+                self.wait
             } else {
                 Duration::ZERO
             };
@@ -331,10 +334,57 @@ impl WinCapture {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
                 unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
+            let mut stream = Stream::open(&self.d3d, item)?;
+            if self.target.is_none() {
+                // Behind our bar: no border of its own, and no long wait.
+                let _ = stream.session.SetIsBorderRequired(false);
+                stream.wait = Duration::from_millis(150);
+            }
+            self.streams.insert(hwnd, stream);
         }
         let d3d = &self.d3d;
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+    }
+
+    /// The user sees SkyAgent's bar on the screen; the model sees what is
+    /// behind it, from a capture of the windows there.
+    fn without_windows_of(&mut self, me: u32, img: &mut Bgra, origin: [f64; 2]) {
+        let all = probe::raw_windows();
+        let holes: Vec<[f64; 4]> = all.iter().filter(|w| w.pid == me && w.on_screen()).map(|w| w.rect()).collect();
+        let mut used = Vec::new();
+        for hole in holes {
+            // Topmost first, down to the first one that fills the whole area.
+            let mut stack: Vec<(isize, [f64; 4])> = Vec::new();
+            for w in all.iter().filter(|w| w.pid != me && w.on_screen() && !winlist::is_shell_window(&w.class)) {
+                let Some(part) = intersect(w.rect(), hole) else { continue };
+                stack.push((w.hwnd, w.rect()));
+                if part == hole || stack.len() == 3 {
+                    break;
+                }
+            }
+            let mut images = Vec::new();
+            for (hwnd, rect) in stack.into_iter().rev() {
+                used.push(hwnd);
+                if let Ok(image) = self.window_image(hwnd)
+                    && let Ok(part) = frame::crop(image, [rect[0], rect[1]], hole)
+                {
+                    let at = [rect[0].max(hole[0]), rect[1].max(hole[1])];
+                    images.push((part, at));
+                }
+            }
+            let layers: Vec<Layer> = images
+                .iter()
+                .map(|(image, at)| Layer {
+                    image,
+                    origin: *at,
+                    keep: [at[0], at[1], image.width as f64, image.height as f64],
+                })
+                .collect();
+            frame::fill(img, origin, hole, &layers);
+        }
+        if self.target.is_none() {
+            self.streams.retain(|k, _| *k < 0 || used.contains(k));
+        }
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -401,7 +451,12 @@ impl Capture for WinCapture {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            let origin = [
+                plan.region[0].max(rect[0] as f64),
+                plan.region[1].max(rect[1] as f64),
+            ];
+            let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            self.without_windows_of(std::process::id(), &mut img, origin);
             if self.repeats {
                 if self.previous.as_ref() == Some(&img) {
                     let (width, height) = self.size;
@@ -469,6 +524,25 @@ impl Capture for WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
+    }
+}
+
+#[test]
+#[ignore = "times hiding the bar (its pid in SKYAGENT_PID) and saves the picture"]
+fn hides_the_real_bar() {
+    let pid = std::env::var("SKYAGENT_PID").unwrap().parse().unwrap();
+    let mut c = WinCapture::new(None).unwrap();
+    for i in 0..12 {
+        std::thread::sleep(Duration::from_millis(250));
+        let (img, _) = c.monitor_stream(1).unwrap();
+        let mut img = img.clone();
+        let t = Instant::now();
+        c.without_windows_of(pid, &mut img, [0.0, 0.0]);
+        println!("patch {i}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        if i == 11 {
+            println!("{} {} {}", img.width, img.height, img.data.len());
+            std::fs::write(std::env::var("SKYAGENT_OUT").unwrap(), &img.data).unwrap();
+        }
     }
 }
 

@@ -51,6 +51,7 @@ def gate(provider, user=False):
         pass
 
     g = WireGate.__new__(WireGate)
+    g.said = lambda: ""
     g.held, g.redirect, g.redirects, g.judge_provider = set(), "", 0, provider
     g.s = SimpleNamespace(
         clock=SimpleNamespace(now=lambda: 0.0),

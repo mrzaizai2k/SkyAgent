@@ -18,12 +18,15 @@ use tauri::{
 };
 mod services;
 use services::Services;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IDCANCEL, IsIconic,
+    GW_HWNDNEXT, GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowRect, SM_SWAPBUTTON, SWP_NOZORDER, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IDCANCEL, IsIconic,
+    LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow,
     HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -31,21 +34,33 @@ type R<T> = Result<T, String>;
 /// The brain has the same limit (brain.sh).
 const TASK_LIMIT: D = D::from_secs(600);
 const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
-/// Hidden from capture only during a task: it also hides the window from
-/// screenshots and remote desktops, which looks like the app never opened.
-fn hide_from_capture(hwnd: isize, hide: bool) -> R<()> {
-    let affinity = if hide {
-        WDA_EXCLUDEFROMCAPTURE
-    } else {
-        WDA_NONE
-    };
-    if unsafe { SetWindowDisplayAffinity(hwnd as _, affinity) } == 0 {
-        return Err(format!(
-            "Cannot change SkyAgent's capture setting: {}",
-            std::io::Error::last_os_error()
-        ));
+/// When the user last touched the text field during a task (ms since start).
+static TYPED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn in_front() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+}
+
+/// The user's main mouse button is down.
+fn button_down() -> bool {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button as i32) < 0
     }
-    Ok(())
+}
+
+fn typing_in_bar() -> bool {
+    in_front() && TYPED.lock().is_ok_and(|t| t.is_some_and(|t| t.elapsed() < D::from_secs(6)))
+}
+
+/// The text field got a key or the keyboard (`on`), or was emptied.
+#[tauri::command]
+fn typing(on: bool) {
+    if let Ok(mut t) = TYPED.lock() {
+        *t = on.then(Instant::now);
+    }
 }
 
 /// Give keyboard focus back to the window the user had in front, so keys the
@@ -68,7 +83,10 @@ fn yield_focus(hwnd: isize) -> R<()> {
                 && !win::probe::is_cloaked(h as isize)
                 // Always on top, so next in line: the taskbar and tool windows.
                 && !winlist::is_taskbar(&win::probe::window_class(h as isize))
-                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+                && !win::open::is_helper(h as isize)
+                // The desktop is a tool window too, and last in line.
+                && (GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+                    || win::probe::window_class(h as isize) == "Progman")
                 && SetForegroundWindow(h) != 0
             {
                 break;
@@ -254,7 +272,8 @@ fn session(hwnd: isize, task: &str, token: String, notify: impl Fn(String) -> R<
     }));
     c.set_confirmer(Box::new(move |summary| allow_step(hwnd, summary)));
     c.set_opener(Box::new(win::open::open));
-    run_task(c, task, notify, || keep_on_top(hwnd))
+    c.set_closer(Box::new(win::close::close));
+    run_task(c, task, notify, hwnd)
 }
 
 /// The bar stays in sight during a task, above apps the task opened, without
@@ -268,11 +287,18 @@ fn keep_on_top(hwnd: isize) {
     }
 }
 
+/// The brain's list of phrases has this one (it keeps 120 letters of each).
+fn in_list(rows: &str, text: &str) -> bool {
+    let short = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();
+    serde_json::from_str::<Vec<serde_json::Value>>(rows)
+        .is_ok_and(|rows| rows.iter().any(|r| r["t"].as_str().is_some_and(|t| short(t) == short(text))))
+}
+
 fn run_task(
     mut c: Client<WsTransport>,
     task: &str,
     notify: impl Fn(String) -> R<()>,
-    on_top: impl Fn(),
+    hwnd: isize,
 ) -> R<()> {
     let created = c.start(D::from_secs(5))?;
     // The screen goes only to the brain picked in the tray menu.
@@ -295,21 +321,40 @@ fn run_task(
     let mut names = std::collections::HashMap::new();
     let mut why = String::new();
     let mut last_top = Instant::now();
-    on_top();
+    keep_on_top(hwnd);
+    let mut held_since: Option<Instant> = None;
+    // Said during the task and not in the brain's list yet.
+    let mut sent: Vec<String> = Vec::new();
     loop {
         c.poll_user()?;
         if c.stopped() {
             return Err("Stopped".into());
         }
         if last_top.elapsed() >= D::from_millis(700) {
-            on_top();
+            keep_on_top(hwnd);
             last_top = Instant::now();
         }
         for text in std::mem::take(&mut *ADDED.lock().map_err(|e| e.to_string())?) {
             c.add_text(&text)?;
+            sent.push(text);
         }
         if start.elapsed() > TASK_LIMIT {
             return Err("Timed out".into());
+        }
+        // The user is typing in the bar or dragging it: nothing is clicked or
+        // typed until that is over, but the pictures go on.
+        if (typing_in_bar() || DRAGGING.load(SeqCst) || (in_front() && button_down())) && held_since.get_or_insert_with(Instant::now).elapsed() < D::from_secs(20) {
+            c.tick_capture()?;
+            std::thread::sleep(D::from_millis(20));
+            continue;
+        }
+        // A press on the bar has to be over first: giving the focus away in
+        // the middle of it freezes the bar for seconds.
+        if held_since.is_some() {
+            std::thread::sleep(D::from_millis(150));
+        }
+        if held_since.take().is_some() || (in_front() && !typing_in_bar()) {
+            let _ = yield_focus(hwnd);
         }
         let event = c.pump(D::from_millis(30))?;
         if c.stopped() {
@@ -335,7 +380,13 @@ fn run_task(
         }
         count = c.results.len();
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if t.state == "done" => return Ok(()),
+            Some(BrainEvent::TaskUpdated(t)) if t.state == "done" => {
+                // Said just as the task ended: the next task takes it.
+                if let Ok(mut added) = ADDED.lock() {
+                    added.splice(0..0, sent);
+                }
+                return Ok(());
+            }
             Some(BrainEvent::TaskUpdated(t)) if t.state == "stopped" => {
                 return Err(if why.is_empty() {
                     "Stopped".into()
@@ -349,6 +400,12 @@ fn run_task(
                     && c.log.last().is_some_and(|l| l.starts_with("confirm false")) =>
             {
                 return Err(format!("Not allowed: {}", r.summary));
+            }
+            // What the user said, phrase by phrase, and how far each one is.
+            Some(BrainEvent::Label(l)) if l.label.starts_with("phrases ") => {
+                let rows = &l.label["phrases ".len()..];
+                sent.retain(|text| !in_list(rows, text));
+                notify(format!("phrases|{rows}"))?
             }
             Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Changing plan" | "Thinking harder") => {
                 notify(format!("note|{}…", l.label))?
@@ -378,17 +435,32 @@ fn add(window: tauri::WebviewWindow, text: String) -> R<()> {
         return Err("Nothing is running".into());
     }
     ADDED.lock().map_err(|e| e.to_string())?.push(text.to_string());
+    typing(false);
     // Give the keyboard back to the app the task works in.
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
     yield_focus(hwnd)
+}
+/// Said just as the task ended: not taken by it.
+#[tauri::command]
+fn leftover() -> Vec<String> {
+    ADDED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default()
 }
 #[tauri::command]
 fn readiness(services: tauri::State<'_, Services>) -> R<()> {
     services.token().map(|_| ())
 }
 
-/// Top centre of the screen, where it covers the least.
+/// Where the user put the bar, else the top centre of the screen.
 fn place(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if let Some((x, y)) = saved_place()
+        && let Ok(monitors) = window.available_monitors()
+        && monitors.iter().any(|m| {
+            let (p, s) = (m.position(), m.size());
+            x >= p.x - 200 && x < p.x + s.width as i32 - 80 && y >= p.y && y < p.y + s.height as i32 - 40
+        })
+    {
+        return window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
     let monitor = window
         .current_monitor()?
         .or(window.primary_monitor()?)
@@ -401,9 +473,17 @@ fn place(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     ))
 }
 
+fn saved_place() -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(data_dir().ok()?.join("bar-place")).ok()?;
+    let (x, y) = text.trim().split_once(' ')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
 fn show(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = place(&window);
+        if !window.is_visible().unwrap_or(false) {
+            let _ = place(&window);
+        }
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -414,12 +494,11 @@ fn show(app: &tauri::AppHandle) {
     }
 }
 
-/// Room under the bar for a message.
+/// Room under the bar for what was said and the answer.
 #[tauri::command]
-fn expand(window: tauri::WebviewWindow, open: bool) -> R<()> {
-    let height = if open { 116.0 } else { 52.0 };
+fn expand(window: tauri::WebviewWindow, height: f64) -> R<()> {
     window
-        .set_size(tauri::LogicalSize::new(460.0, height))
+        .set_size(tauri::LogicalSize::new(460.0, height.clamp(52.0, 240.0)))
         .map_err(|e| e.to_string())
 }
 
@@ -428,9 +507,79 @@ fn hide(window: tauri::WebviewWindow) -> R<()> {
     window.hide().map_err(|e| e.to_string())
 }
 
+/// The bar follows the pointer while the button is down. Windows' own move mode
+/// is not used: during a task it can miss the button going up and then keeps
+/// every later click, the agent's too.
 #[tauri::command]
 fn drag(window: tauri::WebviewWindow) -> R<()> {
-    window.start_dragging().map_err(|e| e.to_string())
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    if DRAGGING.swap(true, SeqCst) {
+        return Ok(());
+    }
+    std::thread::spawn(move || {
+        let place = follow_pointer(hwnd as _);
+        // The press gave the bar the keyboard, but nobody is typing.
+        typing(false);
+        DRAGGING.store(false, SeqCst);
+        // It stays there, also after a restart.
+        if let (Some((x, y)), Ok(dir)) = (place, data_dir()) {
+            let _ = std::fs::write(dir.join("bar-place"), format!("{x} {y}"));
+        }
+    });
+    Ok(())
+}
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+/// Where the bar ended up; None when it never moved.
+fn follow_pointer(hwnd: HWND) -> Option<(i32, i32)> {
+    unsafe {
+        let (mut from, mut bar) = (POINT { x: 0, y: 0 }, std::mem::zeroed::<RECT>());
+        if GetCursorPos(&mut from) == 0 || GetWindowRect(hwnd, &mut bar) == 0 {
+            return None;
+        }
+        let mut place = None;
+        let start = Instant::now();
+        while button_down() && start.elapsed() < D::from_secs(30) {
+            let mut now = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut now) != 0 && (place.is_some() || (now.x, now.y) != (from.x, from.y)) {
+                let to = (bar.left + now.x - from.x, bar.top + now.y - from.y);
+                if place != Some(to) {
+                    SetWindowPos(hwnd, std::ptr::null_mut(), to.0, to.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    place = Some(to);
+                }
+            }
+            std::thread::sleep(D::from_millis(8));
+        }
+        place
+    }
+}
+
+/// "open Opera and " is typed, the rest is not: Opera starts behind the bar.
+/// The keyboard stays here: Windows keeps other windows from coming to the
+/// front, and one that still does gives the keyboard straight back.
+#[tauri::command]
+async fn preload(window: tauri::WebviewWindow, text: String) -> R<()> {
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    if BUSY.load(SeqCst) || !data_dir()?.join("full-control").exists() {
+        return Ok(());
+    }
+    let _ = window.run_on_main_thread(|| unsafe {
+        LockSetForegroundWindow(LSFW_LOCK);
+    });
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let end = Instant::now() + D::from_secs(12);
+        if win::open::preload(&text) {
+            while Instant::now() < end && !BUSY.load(SeqCst) {
+                if win::open::preloaded_in_front() && !BUSY.load(SeqCst) {
+                    unsafe { SetForegroundWindow(hwnd as _) };
+                }
+                std::thread::sleep(D::from_millis(5));
+            }
+        }
+        unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
+    })
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -447,10 +596,8 @@ async fn run(
     if BUSY.swap(true, SeqCst) {
         return Err("Busy".into());
     }
+    unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
     STOP.store(false, SeqCst);
-    if let Ok(mut added) = ADDED.lock() {
-        added.clear();
-    }
     let result = async {
         let token = services.token()?;
         if !tauri::async_runtime::spawn_blocking(move || full_control(hwnd))
@@ -462,9 +609,10 @@ async fn run(
         if STOP.load(SeqCst) {
             return Err("Stopped".into());
         }
-        let ready = hide_from_capture(hwnd, true).and_then(|()| yield_focus(hwnd));
+        let ready = yield_focus(hwnd);
         let result = match ready {
             Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+                win::open::focus_an_app();
                 win::open::open_early(&task);
                 session(hwnd, &task, token, |s| {
                     updates.send(s).map_err(|e| e.to_string())
@@ -475,9 +623,7 @@ async fn run(
             .and_then(|result| result),
             Err(e) => Err(e),
         };
-        let shown = hide_from_capture(hwnd, false);
-        let _ = place(&window);
-        result.and(shown)
+        result
     }
     .await;
     BUSY.store(false, SeqCst);
@@ -486,7 +632,20 @@ async fn run(
 fn main() {
     tauri::Builder::default()
         // A second launch shows the running bar at once.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            // Tests only: words that arrive as speech would, without keys.
+            if cfg!(debug_assertions) && args.get(1).is_some_and(|a| a == "--say") {
+                let words = serde_json::to_string(&args[2..].join(" ")).unwrap_or_default();
+                if let Some(window) = app.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(false) {
+                        show(app);
+                    }
+                    let _ = window.eval(format!("spoken({words})"));
+                }
+                return;
+            }
+            show(app)
+        }))
         .setup(|app| {
             let local = data_dir()?;
             app.manage(Services::start());
@@ -553,7 +712,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            run, stop, add, readiness, expand, hide, drag
+            run, preload, typing, leftover, stop, add, readiness, expand, hide, drag
         ])
         // Closing hides the bar and keeps it warm; Quit is in the tray menu.
         .on_window_event(|window, event| {

@@ -281,6 +281,7 @@ class Session:
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
+        self.early_phrases: list[str] = []  # said before the planner was there
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -837,7 +838,8 @@ class Session:
                     # Typed in the bar while a task runs: the task takes it in
                     # and plans again, like a message to Claude mid-task.
                     running.add_message(d["text"])
-                    await self.emit("say", text=f"Added: {d['text']}")
+                elif add and self.job is not None and not self.job.done():
+                    self.early_phrases.append(d["text"])  # the first plan starts with it
                 elif spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
@@ -1377,6 +1379,7 @@ class Session:
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
+                b.early_phrases, self.early_phrases = [*b.early_phrases, *self.early_phrases], []
                 self.planning = b
                 pointer = getattr(b, "pointer", None)
                 if pointer is not None:
@@ -1471,6 +1474,8 @@ class Session:
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
+        "close_not_open": "it has no open window",
+        "close_still_open": "it still has a window open and may be asking you something",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
@@ -1522,16 +1527,23 @@ class Session:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
+                b.transcript.append(t.title)  # what the user said, for the gate
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 if (
-                    intent.kind == "open" and self.follows_up and failed and not self.stopping
-                    and str(failed[0].extra.get("error")).startswith("open_not_found")
+                    intent.kind in ("open", "close") and self.follows_up and failed and not self.stopping
+                    and str(failed[0].extra.get("error")).startswith(("open_not_found", "close_not_found"))
                 ):
                     # No such app or folder by that exact name: the planner looks for it.
                     handed_over = True
                     return await self.plan(self.brain(planning=True), t)
+                if ran and self.early_phrases:
+                    # More was said during the instant step: the planner goes on.
+                    handed_over = True
+                    b = self.brain(planning=True)
+                    b.feedback.append(f"part 1 already ran: {'; '.join(lines)}. Go on with part 2.")
+                    return await self.plan(b, t)
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.

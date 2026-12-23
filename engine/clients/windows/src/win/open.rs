@@ -2,6 +2,7 @@
 //! named Settings pages and web links. Only names from these lists are ever
 //! launched, or an existing local folder: never a file, a command or arguments.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -10,13 +11,14 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN, SIGDN_NORMALDISPLAY,
     SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
+    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -54,6 +56,7 @@ const SETTINGS: &[(&str, &str)] = &[
 
 const FOLDERS: &[(&str, &str)] = &[
     ("downloads", "shell:Downloads"),
+    ("download", "shell:Downloads"),
     ("documents", "shell:Personal"),
     ("desktop", "shell:Desktop"),
     ("pictures", "shell:My Pictures"),
@@ -273,30 +276,119 @@ fn is_window_of(name: &str, id: &str, window_id: &str, exe: &str) -> bool {
 }
 
 /// The app id a window declares ("" when it declares none).
-fn window_app_id(h: HWND) -> String {
+fn window_app_id(h: HWND, pid: u32) -> String {
     // SAFETY: read-only property query; COM is initialized on this thread.
-    unsafe {
+    let own = unsafe {
         SHGetPropertyStoreForWindow::<IPropertyStore>(h)
             .and_then(|s| s.GetValue(&PKEY_AppUserModel_ID))
             .map(|v| v.to_string())
             .unwrap_or_default()
+    };
+    if own.is_empty() { probe::package_app_id(pid).unwrap_or_default() } else { own }
+}
+
+/// Open app windows, topmost first (minimized counts), ours aside.
+fn app_windows() -> impl Iterator<Item = winlist::RawWindow> {
+    probe::raw_windows().into_iter().filter(|w| {
+        w.visible
+            && !w.cloaked
+            && !w.tool
+            && !winlist::is_shell_window(&w.class)
+            && w.pid != std::process::id()
+            && !probe::title(w.hwnd).is_empty()
+    })
+}
+
+/// The topmost app the user can see. Not Windows' own small helpers, which
+/// have a title too ("PopupHost").
+fn top_app() -> Option<winlist::RawWindow> {
+    app_windows().find(|w| w.on_screen() && !is_helper(w.hwnd))
+}
+
+/// A window too small to work in, or Windows' own invisible popup holder: the
+/// keyboard is lost there.
+pub fn is_helper(raw: isize) -> bool {
+    let mut r = RECT::default();
+    // SAFETY: a plain read into a valid rect.
+    let known = unsafe { GetWindowRect(probe::hwnd(raw), &mut r) }.is_ok();
+    !known || r.right - r.left < 160 || r.bottom - r.top < 100 || probe::title(raw) == "PopupHost"
+}
+
+/// The window that gets the keyboard back when our bar lets go of it.
+pub(super) fn behind_our_bar() -> Option<HWND> {
+    top_app().map(|w| probe::hwnd(w.hwnd))
+}
+
+/// Before a task: when the keyboard is with the taskbar or a leftover window
+/// with no name, give it to the topmost app, where the user is looking. The
+/// desktop and an app's own menus keep it.
+pub fn focus_an_app() {
+    // SAFETY: read-only window queries.
+    let (front, pid) = unsafe {
+        let front = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        (front, pid)
+    };
+    let raw = front.0 as isize;
+    if app_windows().any(|w| w.hwnd == raw) || matches!(probe::window_class(raw).as_str(), "Progman" | "WorkerW") {
+        return;
+    }
+    if let Some(top) = top_app()
+        && winlist::owner(&top).0 != pid
+    {
+        bring_forward(probe::hwnd(top.hwnd));
     }
 }
 
-/// The app's topmost open window (minimized counts), ours aside.
-fn running(name: &str, id: &str) -> Option<HWND> {
-    probe::raw_windows().into_iter().find_map(|w| {
+/// The open windows of one Start menu app, topmost first.
+pub(super) fn windows_of(name: &str, id: &str) -> impl Iterator<Item = HWND> {
+    app_windows().filter_map(move |w| {
         let h = probe::hwnd(w.hwnd);
-        if !w.visible || w.cloaked || w.tool || winlist::is_shell_window(&w.class) || w.pid == std::process::id() {
-            return None;
-        }
-        if probe::title(w.hwnd).is_empty() {
-            return None;
-        }
-        let exe = probe::image_path(winlist::owner(&w).0).unwrap_or_default();
-        let exe = exe.rsplit('\\').next().unwrap_or_default().to_string();
-        is_window_of(name, id, &window_app_id(h), &exe).then_some(h)
+        let pid = winlist::owner(&w).0;
+        let exe = probe::image_path(pid).unwrap_or_default();
+        let exe = exe.rsplit('\\').next().unwrap_or_default();
+        is_window_of(name, id, &window_app_id(h, pid), exe).then_some(h)
     })
+}
+
+/// The windows of an app that is not in the Start menu but puts its name at
+/// the end of its titles. None when more than one program does.
+pub(super) fn windows_titled(name: &str) -> Vec<HWND> {
+    let found: Vec<_> = app_windows().filter(|w| title_ends_with_app(&probe::title(w.hwnd), name)).collect();
+    if found.iter().any(|w| w.pid != found[0].pid) {
+        return Vec::new();
+    }
+    found.iter().map(|w| probe::hwnd(w.hwnd)).collect()
+}
+
+fn title_ends_with_app(title: &str, name: &str) -> bool {
+    // Some titles end in spaces or invisible marks.
+    let title = title.trim_end_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let name = name.trim().to_lowercase();
+    // What comes before the name is a separator ("x - App", "x<tab>App"),
+    // not a word and one plain space.
+    name.chars().count() >= 3
+        && title.strip_suffix(&name).is_some_and(|rest| {
+            let gap = rest.len() - rest.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+            rest.is_empty() || (gap > 0 && !rest.ends_with(|c: char| c.is_alphanumeric()) && &rest[rest.len() - gap..] != " ")
+        })
+}
+
+fn running(name: &str, id: &str) -> Option<HWND> {
+    windows_of(name, id).next()
+}
+
+/// The Start menu app a `close` means: its name, or the end of it ("teams"
+/// is "Microsoft Teams"). Stricter than `open`: never a guess from the start.
+pub(super) fn app_to_close(name: &str) -> windows::core::Result<Option<(String, String)>> {
+    let apps = apps()?;
+    Ok(pick(&apps, name).filter(|(shown, _)| named(shown, name)).map(|(n, id)| (n.to_string(), id.to_string())))
+}
+
+fn named(shown: &str, name: &str) -> bool {
+    let (shown, name) = (shown.to_lowercase(), name.trim().to_lowercase());
+    shown == name || shown.ends_with(&format!(" {name}"))
 }
 
 /// Put a window in front. Windows refuses this to a background program, so it
@@ -386,12 +478,23 @@ fn apps() -> windows::core::Result<Vec<(String, String)>> {
     }
 }
 
-/// The app started last, and when. Held while one opens: one at a time.
-static STARTED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+struct Started {
+    id: String,
+    at: Instant,
+    /// The windows that were open before it.
+    before: HashSet<isize>,
+}
+
+/// The app started last. Held while one opens: one at a time.
+static STARTED: Mutex<Option<Started>> = Mutex::new(None);
 
 /// The app a task starts with: "open Telegram and say hi" gives "Telegram".
 /// Browsers are left out, since the page to open is not known yet.
 pub fn first_app(task: &str) -> Option<String> {
+    first_named(task).filter(|name| !BROWSERS.iter().any(|(b, _)| *b == name.to_lowercase()))
+}
+
+fn first_named(task: &str) -> Option<String> {
     let task = task.trim();
     let lower = task.to_lowercase();
     if lower.len() != task.len() {
@@ -402,7 +505,7 @@ pub fn first_app(task: &str) -> Option<String> {
     let name = task[start..start + end].trim();
     let words = name.split_whitespace().count();
     let low = name.to_lowercase();
-    let page = BROWSERS.iter().any(|(b, _)| *b == low) || [" on ", " in ", " with "].iter().any(|w| low.contains(w));
+    let page = [" on ", " in ", " with "].iter().any(|w| low.contains(w));
     (1..=3).contains(&words).then_some(())?;
     (!page && fixed(name).is_none() && low != "file explorer").then(|| name.to_string())
 }
@@ -413,6 +516,49 @@ pub fn open_early(task: &str) {
     if let Some(name) = first_app(task) {
         std::thread::spawn(move || open(&name));
     }
+}
+
+/// The app's own name, give or take a version or the word "browser".
+fn same_app(shown: &str, name: &str) -> bool {
+    let shown = shown.to_lowercase();
+    let extra = |w: &str| w == "browser" || w.starts_with(|c: char| c.is_ascii_digit());
+    let short: Vec<_> = shown.split_whitespace().filter(|w| !extra(w)).collect();
+    named(&shown, name) || short.join(" ") == name.to_lowercase()
+}
+
+/// While the task is still being typed ("open Opera and "): start that app
+/// behind the bar. Only an installed app of that name with no window yet.
+/// True when one was started.
+pub fn preload(typed: &str) -> bool {
+    // The separator ends the text here; `first_named` trims it.
+    let Some(name) = first_named(&format!("{typed}x")) else { return false };
+    on_shell_thread(move || {
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let apps = apps().map_err(|e| e.to_string())?;
+        let (shown, id) = pick(&apps, &name).filter(|(shown, _)| same_app(shown, &name)).ok_or("open_not_found")?;
+        if running(shown, id).is_some() {
+            return Err("already open".into());
+        }
+        let before = app_windows().map(|w| w.hwnd).collect();
+        *started = Some(Started { id: id.to_string(), at: Instant::now(), before });
+        let target = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+        // SAFETY: the target is an entry of the Start menu's own list.
+        let code = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNOACTIVATE) };
+        Ok(code.0 as isize > 32)
+    })
+    .unwrap_or(false)
+}
+
+/// The window that came up since the last app was started, topmost first.
+fn new_window(s: &Started) -> Option<HWND> {
+    app_windows().find(|w| !s.before.contains(&w.hwnd)).map(|w| probe::hwnd(w.hwnd))
+}
+
+/// The preloaded app took the front while the user is typing.
+pub fn preloaded_in_front() -> bool {
+    let started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    let front = unsafe { GetForegroundWindow() };
+    !front.0.is_null() && started.as_ref().is_some_and(|s| !s.before.contains(&(front.0 as isize)))
 }
 
 fn launch(name: &str) -> Result<&'static str, String> {
@@ -433,10 +579,20 @@ fn launch(name: &str) -> Result<&'static str, String> {
         if new.is_none() {
             // Started a moment ago (see `open_early`): its window is still
             // coming, so wait for it instead of starting the app twice.
-            let recent = started.as_ref().is_some_and(|(i, t)| i == id && t.elapsed() < Duration::from_secs(8));
+            let recent = started.as_ref().is_some_and(|s| {
+                let age = s.at.elapsed();
+                s.id == id && (age < Duration::from_secs(8) || (age < Duration::from_secs(60) && new_window(s).is_some()))
+            });
             let end = Instant::now() + Duration::from_millis(if recent { 3000 } else { 0 });
             loop {
                 if let Some(h) = running(shown, id)
+                    && (unsafe { GetForegroundWindow() } == h || bring_forward(h))
+                {
+                    return Ok("app");
+                }
+                // Its program may carry another name (a launcher): a window
+                // that came up since then is the one.
+                if let Some(h) = started.as_ref().filter(|_| recent).and_then(new_window)
                     && (unsafe { GetForegroundWindow() } == h || bring_forward(h))
                 {
                     return Ok("app");
@@ -450,7 +606,8 @@ fn launch(name: &str) -> Result<&'static str, String> {
                 return Ok("app");
             }
         }
-        *started = Some((id.to_string(), Instant::now()));
+        let before = app_windows().map(|w| w.hwnd).collect();
+        *started = Some(Started { id: id.to_string(), at: Instant::now(), before });
         ("app", format!("shell:AppsFolder\\{id}"))
     };
     let arguments = address.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr()));
@@ -469,20 +626,26 @@ fn launch(name: &str) -> Result<&'static str, String> {
     Ok(kind)
 }
 
-/// Runs on its own thread: the shell wants a single-threaded apartment.
 pub fn open(name: &str) -> Result<&'static str, String> {
     let name = name.to_string();
+    on_shell_thread(move || launch(&name))
+}
+
+/// Runs on its own thread: the shell wants a single-threaded apartment.
+pub(super) fn on_shell_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     std::thread::spawn(move || {
         // SAFETY: paired with CoUninitialize on this same thread.
         let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        let r = launch(&name);
+        let r = work();
         if ok {
             unsafe { CoUninitialize() };
         }
         r
     })
     .join()
-    .map_err(|_| "open: failed".to_string())?
+    .map_err(|_| "the Windows shell call failed".to_string())?
 }
 
 #[cfg(test)]
@@ -546,6 +709,17 @@ mod tests {
         assert!(is_window_of("Zalo", "com.vng.zalo", "", "Zalo.exe"));
         assert!(is_window_of("Moonlight", "{6D80}\\Moonlight Game\\Moonlight.exe", "", "Moonlight.exe"));
         assert!(!is_window_of("Notepad", "Microsoft.WindowsNotepad!App", "", "zalo.exe"));
+        assert!(title_ends_with_app("Tab 1 image.png - WPS Photos \u{200e}", "wps photos"));
+        assert!(title_ends_with_app("Quy Nhon trip.png \tWPS Photos", "WPS Photos"));
+        assert!(!title_ends_with_app("My WPS Photos", "WPS Photos"), "a page or a file, not the app");
+        assert_eq!(first_named("open opera and x").as_deref(), Some("opera"));
+        assert_eq!(first_named("open operax"), None, "the name is not finished yet");
+        assert!(same_app("Opera Browser", "opera") && same_app("Blender 4.5", "Blender"));
+        assert!(!same_app("Chrome Remote Desktop", "chrome"));
+        let teams = "MSTeams_8wekyb3d8bbwe!MSTeams";
+        assert!(is_window_of("Microsoft Teams", teams, teams, "ms-teams.exe"), "by its package");
+        assert!(named("Microsoft Teams", "teams") && named("Zalo", " zalo"));
+        assert!(!named("Microsoft Teams", "microsoft") && !named("Zalo", "facebook"));
         assert_eq!(wants_new("new Edge window"), Some("Edge"));
         assert_eq!(wants_new("Edge"), None);
         assert_eq!(in_browser("Edge https://www.facebook.com"), Some(("msedge.exe", "https://www.facebook.com")));
@@ -559,13 +733,22 @@ mod tests {
     fn shows_running_apps() {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
         let apps = apps().unwrap();
-        for name in ["Edge", "Zalo", "Telegram", "Visual Studio Code", "Claude", "File Explorer", "Notepad"] {
+        for name in ["Opera", "Blender", "CapCut", "Teams", "Edge", "Zalo", "Telegram", "Visual Studio Code", "Claude", "File Explorer", "Notepad"] {
             let found = pick(&apps, name).map(|(shown, id)| (shown, running(shown, id).is_some()));
             println!("{name}: {found:?}");
         }
     }
 
     /// Looks a folder up on this PC; opens nothing.
+    #[test]
+    #[ignore = "takes the keyboard from the taskbar"]
+    fn an_app_gets_the_keyboard_back() {
+        let front = || probe::window_class(unsafe { GetForegroundWindow() }.0 as isize);
+        println!("before {:?} {:?}", front(), top_app().map(|w| (probe::title(w.hwnd), w.class, w.bounds)));
+        focus_an_app();
+        println!("after {:?}", front());
+    }
+
     #[test]
     #[ignore = "reads folder names on this PC"]
     fn finds_a_real_folder() {

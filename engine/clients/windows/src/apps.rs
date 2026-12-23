@@ -66,8 +66,9 @@ pub fn remember(seen: &mut Vec<App>, now: Vec<App>) {
 }
 
 /// `seen`: programs noticed since the task began. `now`: those with a window
-/// at this moment. `running`: file names of every process, lowercase.
-pub fn state(name: &str, seen: &[App], now: &[App], running: &BTreeSet<String>) -> AppState {
+/// at this moment. `running`: file names of every process, lowercase. `front`:
+/// the program whose window is in front.
+pub fn state(name: &str, seen: &[App], now: &[App], running: &BTreeSet<String>, front: &str) -> AppState {
     let name = words(name);
     if name.is_empty() {
         return AppState::default();
@@ -86,18 +87,24 @@ pub fn state(name: &str, seen: &[App], now: &[App], running: &BTreeSet<String>) 
             known: titled(seen) > 0,
             running: None,
             windows: titled(now) as u32,
+            front: false,
         };
     }
     AppState {
         known: true,
         running: Some(exes.iter().any(|e| running.contains(*e))),
         windows: now.iter().filter(|a| exes.contains(a.exe.as_str())).map(|a| a.titles.len()).sum::<usize>() as u32,
+        front: exes.contains(front),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(name: &str, seen: &[App], now: &[App], running: &BTreeSet<String>) -> AppState {
+        super::state(name, seen, now, running, "ms-teams.exe")
+    }
 
     fn app(exe: &str, description: &str, titles: &[&str]) -> App {
         App {
@@ -122,6 +129,7 @@ mod tests {
         let seen = start();
         let s = state("Microsoft Teams", &seen, &seen, &exes(&["ms-teams.exe", "msedge.exe"]));
         assert_eq!((s.known, s.running, s.windows), (true, Some(true), 1), "a page about Teams is not Teams");
+        assert!(s.front && !state("Microsoft Edge", &seen, &seen, &exes(&["msedge.exe"])).front);
         let tray = [app("ms-teams.exe", "", &[])];
         let s = state("teams", &seen, &tray, &exes(&["ms-teams.exe"]));
         assert_eq!((s.known, s.running, s.windows), (true, Some(true), 0));

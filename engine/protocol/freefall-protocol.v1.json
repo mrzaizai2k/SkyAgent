@@ -357,7 +357,7 @@
         "state": {
           "type": "object", "required": ["known", "windows"], "additionalProperties": false,
           "description": "Only when the query named an app: whether that app was there earlier in this task, runs now, and how many windows it has open.",
-          "properties": {"known": {"type": "boolean"}, "running": {"type": "boolean"}, "windows": {"type": "integer", "minimum": 0}}
+          "properties": {"known": {"type": "boolean"}, "running": {"type": "boolean"}, "windows": {"type": "integer", "minimum": 0}, "front": {"type": "boolean"}}
         }
       },
       "examples": [{"query_id": "ax_1", "app": "FixtureApp", "elements": [{"role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}], "frame": [1280, 800]}]

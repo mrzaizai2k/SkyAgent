@@ -99,7 +99,7 @@ pub(super) fn our_window(h: HWND) -> bool {
 
 /// Our bar floats over other windows: move it to the other end of the screen
 /// when it covers the point, so the click reaches what the model saw there.
-fn step_aside(point: POINT) {
+pub(super) fn step_aside(point: POINT) {
     unsafe {
         let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
         if !our_window(root) {
@@ -121,7 +121,17 @@ fn step_aside(point: POINT) {
         } else {
             work.top + 8
         };
-        let _ = SetWindowPos(root, None, r.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(root, None, r.left, y, 0, 0, flags);
+        // Back to where the user put it, unless it was moved meanwhile.
+        let root = root.0 as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let (h, mut now) = (HWND(root as *mut _), RECT::default());
+            if GetWindowRect(h, &mut now).is_ok() && (now.left, now.top) == (r.left, y) {
+                let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, flags);
+            }
+        });
     }
 }
 
@@ -405,11 +415,13 @@ impl WinInput {
             &mut |records, cleanup| {
                 // Releasing already-held inputs must still work after refusal or takeover.
                 if !cleanup && let Some(f) = expected {
-                    let covered =
-                        |point| unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT).0 as isize != f.window };
+                    let covered = |point| {
+                        step_aside(point);
+                        unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT).0 as isize != f.window }
+                    };
                     let mut pt = POINT::default();
                     let cursor = unsafe { GetCursorPos(&mut pt) }.is_ok().then_some(pt);
-                    if super::ax::foreground() != Some(f) || batch_hits(records, screen, cursor, covered) {
+                    if super::ax::keyboard_window() != Some(f) || batch_hits(records, screen, cursor, covered) {
                         stale = true;
                         return 0;
                     }

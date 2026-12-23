@@ -345,6 +345,9 @@ pub struct AppState {
     pub running: Option<bool>,
     /// Its open windows, minimized ones too.
     pub windows: u32,
+    /// One of them is in front.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub front: bool,
 }
 
 // ------------------------------------------------------------------ brain -> client

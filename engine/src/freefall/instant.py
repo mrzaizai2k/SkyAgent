@@ -1,6 +1,7 @@
 """Instant commands: a small English grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
+    close <app>                -> close "<name>"   (Windows)
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
@@ -123,6 +124,8 @@ _BROWSER_NAMES = frozenset(
         "sigmaos",
         "dia",
         "comet",
+        "coc coc",
+        "cốc cốc",
         "thorium",
         "yandex",
         "whale",
@@ -427,6 +430,21 @@ def match(
             return None
         return Intent("open", text=name)
 
+    if verb in ("close", "đóng") and rest and resolve_platform(platform) == "windows":
+        name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
+        name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+        if (
+            not name
+            or len(name) > MAX_OPEN_CHARS
+            or len(name.split()) > 4
+            or not _OPEN_NAME.match(name)
+            or _ARTICLE.match(name)
+            or _TASKY.search(name)
+            or re.search(r"\b(it|all|every\w*|tabs?|windows?|pages?|files?|folders?|tray)\b", name, re.I)
+        ):
+            return None
+        return Intent("close", text=name)
+
     m = _SCROLL.match(low)
     if m:
         sign = 1 if m.group(1) == "down" else -1
@@ -539,6 +557,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]
+    if k == "close":
+        return ["close " + quote(intent.text)]
     if k == "click":
         if pointer is None:
             raise InstantError(

@@ -75,6 +75,7 @@ from ..commands import (
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..instant import is_browser
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -1693,7 +1694,7 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
     {"control", "shift", "tab"},
     {"control", "shift", "t"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open", "close"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -1854,6 +1855,16 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+_CLOSE_WORDS = re.compile(r"\b(close|quit|exit|đóng|thoát|tắt)\b", re.I)
+
+
+def asked_to_close(said: str, app: str) -> bool:
+    """The user's own words say close, and name this app ("close teams" for
+    "Microsoft Teams")."""
+    words = re.findall(r"\w+", app.casefold())
+    return bool(words and _CLOSE_WORDS.search(said)) and words[-1] in re.findall(r"\w+", said.casefold())
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -1881,6 +1892,8 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        # What the user said for this task (the brain sets it), for `close`.
+        self.said: Callable[[], str] = lambda: ""
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -2009,6 +2022,8 @@ class SafetyGate:
                     v = self._combo(self.held_keys(held) | {typed_key(ch)})
                     if v is not None:
                         return v
+        if cmd.verb == "close" and is_browser(cmd.args["text"]):
+            return Verdict("confirm", f"{CLOSE_REASON}: every window of {cmd.args['text']}")
         keys = self.keys_down(cmd, held)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             # A combo fires once a non-modifier key is down with it: holding
@@ -2192,6 +2207,12 @@ class SafetyGate:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if v is None and cmd.verb == "close" and self.mode != "off":
+            # Closing asks the app's own windows, as its X button does. Fine
+            # when the user asked for it; anything else gets a second look.
+            if asked_to_close(self.said(), cmd.args["text"]):
+                return Verdict("allow", "the user asked to close it")
+            return Verdict("confirm", f"risk high: closes {cmd.args['text']}, which the task does not ask for")
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
@@ -2306,6 +2327,8 @@ class SafetyGate:
         app or closes a window or tab, else None. Checked on its own, not
         through rule_check: an earlier rule (a delete combo, multiline text)
         names the line first, and cmd+delete+q still quits."""
+        if cmd.verb == "close" and is_browser(cmd.args["text"]):
+            return f"{CLOSE_REASON}: every window of {cmd.args['text']}"
         keys = self.keys_down(cmd)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             if any(c <= keys for c in self.close_combos):

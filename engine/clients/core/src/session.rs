@@ -179,6 +179,7 @@ pub struct Client<T: Transport> {
     monitor: Option<UserMonitor>,
     confirmer: Option<Confirmer>,
     opener: Option<Opener>,
+    closer: Option<Opener>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -216,6 +217,7 @@ impl<T: Transport> Client<T> {
             monitor: None,
             confirmer: None,
             opener: None,
+            closer: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -793,6 +795,9 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
+        if let Line::Close { target } = &line {
+            return self.close(target);
+        }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
             .frames
@@ -900,6 +905,11 @@ impl<T: Transport> Client<T> {
         self.opener = Some(opener);
     }
 
+    /// What `close "Name"` uses in drive mode.
+    pub fn set_closer(&mut self, closer: Opener) {
+        self.closer = Some(closer);
+    }
+
     /// Answering takes the mouse or keyboard, so that input is not a takeover;
     /// anything done before it still counts.
     fn ask_user(&mut self, summary: &str, check_focus: Option<&str>) -> Result<bool, String> {
@@ -965,6 +975,23 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "shell", "open": opener(name)? }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+
+    /// `close "name"`: no input events. Only in drive mode over the whole
+    /// screen: a session limited to one app closes nothing.
+    fn close(&self, name: &str) -> Result<Value, String> {
+        if let CaptureScope::Private { .. } = &self.cfg.scope {
+            return Err("off_target_app".into());
+        }
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "planned": ["close"] }));
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some(closer) = &self.closer
+        {
+            return Ok(json!({ "via": "window-close", "close": closer(name)? }));
+        }
+        Err("bad_command: this client cannot close apps yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

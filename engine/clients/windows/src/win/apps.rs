@@ -10,6 +10,7 @@ use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersio
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{HSTRING, PCWSTR};
 
 use super::probe;
@@ -59,7 +60,9 @@ impl Watch {
         let now = open_apps(None);
         let running = processes()?;
         let notes = self.0.lock().ok()?;
-        Some(apps::state(name, &notes.seen, &now, &running))
+        let front = probe::image_path(probe::pid_of(unsafe { GetForegroundWindow() })).unwrap_or_default();
+        let front = front.rsplit('\\').next().unwrap_or_default().to_lowercase();
+        Some(apps::state(name, &notes.seen, &now, &running, &front))
     }
 }
 
