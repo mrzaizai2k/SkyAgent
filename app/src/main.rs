@@ -75,6 +75,24 @@ fn yield_focus(hwnd: isize) -> R<()> {
         if !ours(GetForegroundWindow()) {
             return Ok(());
         }
+        // Stop taking the keyboard back first (`keep_keyboard`).
+        if let Ok(mut keep) = KEEP.lock()
+            && keep.is_some()
+        {
+            *keep = Some(Instant::now());
+        }
+        LockSetForegroundWindow(LSFW_UNLOCK);
+        let gone = |ms: u64| {
+            let end = Instant::now() + D::from_millis(ms);
+            while ours(GetForegroundWindow()) {
+                if Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(D::from_millis(10));
+            }
+            true
+        };
+        let mut tried = 0;
         let mut h = GetWindow(hwnd as _, GW_HWNDNEXT);
         while !h.is_null() {
             if IsWindowVisible(h) != 0
@@ -89,15 +107,19 @@ fn yield_focus(hwnd: isize) -> R<()> {
                     || win::probe::window_class(h as isize) == "Progman")
                 && SetForegroundWindow(h) != 0
             {
-                break;
+                // Some windows say yes and never take it: then the next one.
+                if gone(200) {
+                    return Ok(());
+                }
+                tried += 1;
+                if tried == 4 {
+                    break;
+                }
             }
             h = GetWindow(h, GW_HWNDNEXT);
         }
-        for _ in 0..20 {
-            if !ours(GetForegroundWindow()) {
-                return Ok(());
-            }
-            std::thread::sleep(D::from_millis(10));
+        if gone(100) || win::open::give_to_top_app() {
+            return Ok(());
         }
     }
     Err("Could not hand focus back to your window".into())
@@ -625,10 +647,11 @@ fn keep_keyboard(hwnd: isize, time: D) {
                     unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
                     return;
                 }
-            }
-            if !in_front() {
-                unsafe { SetForegroundWindow(hwnd as _) };
-                note("the bar took the keyboard back");
+                // Under the lock, so never after `yield_focus` ended it.
+                if !in_front() {
+                    unsafe { SetForegroundWindow(hwnd as _) };
+                    note("the bar took the keyboard back");
+                }
             }
             std::thread::sleep(D::from_millis(5));
         }

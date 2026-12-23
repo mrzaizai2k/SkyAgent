@@ -311,7 +311,17 @@ pub fn is_helper(raw: isize) -> bool {
     let mut r = RECT::default();
     // SAFETY: a plain read into a valid rect.
     let known = unsafe { GetWindowRect(probe::hwnd(raw), &mut r) }.is_ok();
-    !known || r.right - r.left < 160 || r.bottom - r.top < 100 || probe::title(raw) == "PopupHost"
+    !known
+        || r.right - r.left < 160
+        || r.bottom - r.top < 100
+        || probe::title(raw) == "PopupHost"
+        || is_system_layer(&probe::window_class(raw))
+}
+
+/// Windows' own layers over the whole screen, such as dictation (Win + H) and
+/// the emoji panel. A Store app's window is an ApplicationFrameWindow instead.
+fn is_system_layer(class: &str) -> bool {
+    class == "Windows.UI.Core.CoreWindow"
 }
 
 /// The window that gets the keyboard back when our bar lets go of it.
@@ -389,6 +399,12 @@ pub(super) fn app_to_close(name: &str) -> windows::core::Result<Option<(String, 
 fn named(shown: &str, name: &str) -> bool {
     let (shown, name) = (shown.to_lowercase(), name.trim().to_lowercase());
     shown == name || shown.ends_with(&format!(" {name}"))
+}
+
+/// The same for the bar, when the plain way did not work: true when a window
+/// other than ours is in front.
+pub fn give_to_top_app() -> bool {
+    top_app().is_some_and(|w| bring_forward(probe::hwnd(w.hwnd)))
 }
 
 /// Put a window in front. Windows refuses this to a background program, so it
@@ -778,6 +794,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(theme("Windows Dark Mode"), Some(false));
         assert_eq!(theme("dark mode"), None);
+    }
+
+    #[test]
+    fn dictation_is_not_an_app() {
+        assert!(is_system_layer("Windows.UI.Core.CoreWindow"));
+        for app in ["ApplicationFrameWindow", "Chrome_WidgetWin_1", "CabinetWClass", "Progman"] {
+            assert!(!is_system_layer(app), "{app}");
+        }
     }
 
     #[test]
