@@ -15,8 +15,13 @@ KEEP = 100
 _TYPED = re.compile(r'(\btype(?:\s+#\d+)?\s+)"((?:[^"\\]|\\.)*)("?)')
 
 
+# Phone, card and account numbers.
+_NUMBER = re.compile(r"(?<![\w.])\+?(?:\d{8,}|\d{2,4}(?:[.-]\d{3,4}){2,4}|0\d{2,3} \d{3} \d{3,4})(?![\w.])")
+
+
 def redact(text: str) -> str:
-    return _TYPED.sub(lambda m: f"{m[1]}({len(m[2])} characters)", str(text))
+    text = _TYPED.sub(lambda m: f"{m[1]}({len(m[2])} characters)", str(text))
+    return _NUMBER.sub("(number)", text)
 
 
 class TaskLog:
@@ -33,7 +38,7 @@ class TaskLog:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         for old in sorted(self.folder.glob("*.log"))[: -KEEP + 1]:
             old.unlink(missing_ok=True)
-        slug = re.sub(r"[^\w]+", "-", title.lower()).strip("-")[:40] or "task"
+        slug = re.sub(r"[^\w]+", "-", redact(title).lower()).strip("-")[:40] or "task"
         self.path = self.folder / f"{time.strftime('%Y-%m-%d_%H%M%S')}_{slug}.log"
         self._start = time.monotonic()
         self._spent: dict[str, float] = {}

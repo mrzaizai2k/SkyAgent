@@ -13,7 +13,7 @@ from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.decide import get_decider
 from freefall.server.session import Session
-from freefall.server.dispatch import MAX_REDIRECTS, WireGate
+from freefall.server.dispatch import WireGate
 
 
 def sync(fn):
@@ -80,9 +80,9 @@ async def test_ok_runs_without_a_question():
 @sync
 async def test_wrong_target_is_refused_with_a_reason_then_the_user_decides():
     g, asked = gate(Says('{"verdict":"wrong_target","say":"The open chat is Sách Nói."}'))
-    for _ in range(MAX_REDIRECTS):
-        assert await g.ask(CLICK, RISK) is False
-        assert g.redirect == "The open chat is Sách Nói." and asked == []
+    # Back to the planner once; the same step again is the user's decision.
+    assert await g.ask(CLICK, RISK) is False
+    assert g.redirect == "The open chat is Sách Nói." and asked == []
     assert await g.ask(CLICK, RISK) is False
     assert "Sách Nói" in asked[0]
 

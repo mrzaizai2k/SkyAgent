@@ -27,13 +27,18 @@ is("don't open Facebook",["don't open Facebook"]);
 is("đừng mở Facebook",["đừng mở Facebook"]);
 is("hello",[]);is("",[]);
 is("Mở Facebook rồi search Hà Nội.",["open:Facebook!","search:Hà Nội@facebook"]);
+for(const [a,b] of [["send the comment","just send the comments."],["send the comment","Okay, can you send the comment?"],["open the first chat","Okay, open first chat."],["gửi tin này","rồi gửi tin này đi"]])assert(hear.same(a,b),a+" = "+b);
+for(const [a,b] of [["scroll down","scroll down"],["zoom in","zoom in"],["make it bigger","make it bigger"],["open new tab","open new tab"],["undo","undo"],["send hi to Mai","send hi to Lan"],["open Facebook","close Facebook"],["send the comment","send the comment to Mai"],["okay","ok"]])assert(!hear.same(a,b),a+" / "+b);
+for(const t of ["Okay, thank you.","Oh, yeah. Good.","cảm ơn nhé","Great!"])assert(hear.nice(t),t);
+for(const t of ["Good, then open CapCut","thank Mai for me","ok gửi đi",""])assert(!hear.nice(t),t);
+is("make it smaller, like a 50%",["make it smaller, like a 50%"]);
 console.log("hear.js ok");
 
 const Speech=require("./ui/speech.js");
 // Each step: "~words" is a live result, anything else is a finished sentence.
-async function talk(steps,{busy=false,starts=false,asked=false,fails=[]}={}){
+async function talk(steps,{busy=false,starts=false,recent=false,asked=false,fails=[]}={}){
  const log=[];let clock=0,timer=null;
- const x=new Speech({hear:(t,site)=>hear(t,S,site),busy:()=>busy,asked:()=>asked,
+ const x=new Speech({hear:(t,site)=>hear(t,S,site),busy:()=>busy,asked:()=>asked,recent:()=>recent,from:t=>hear.from(t,S),nice:hear.nice,
   open:async c=>{log.push(c.kind==="open"?"open "+c.name:`search ${c.q}@${c.site}`);return !fails.includes(c.name)},
   run:(t,done)=>{if(starts)busy=true;log.push("run "+t+(done.length?" | done: "+done.join(", "):""))},later:(fn)=>{timer=fn;return()=>{timer=null}},stop:()=>log.push("STOP"),ignore:t=>log.push("ignored "+t)},()=>clock+=100);
  for(const s of steps){if(s==="..."){timer?.();await x.chain;continue}s[0]==="~"?x.interim(s.slice(1)):x.final(s);await x.chain}
@@ -57,7 +62,21 @@ await t(["send hi to Mai, no wait, Ngan"],["run send hi to Mai, no wait, Ngan"])
 // Said while a task runs: always the planner's decision.
 const B={busy:true};
 for(const w of ["Okay, I want a duplicate of it and then make the second one smaller.","No, I mean you should type my phone number.","And type hello for me."])await t([w],["run "+w],B);
-await t(["ok.","uh"],[],B);
+await t(["ok.","uh","Okay, thank you.","Oh, yeah. Good."],[],B);
+await t(["Thank you."],[]);
+await t(["Good."],["run Good"],{asked:true});
+// Small talk first, then the request.
+await t(["Okay, that's not a big deal. Remove my Facebook and VNExpress tabs on Edge."],["run Remove my Facebook and VNExpress tabs on Edge"]);
+await t(["Thank you. Now close all the Facebook and VNExpress tab on Edge."],["run close all the Facebook and VNExpress tab on Edge"]);
+await t(["Cool. Now remove that Notepad."],["run remove that Notepad"]);
+await t(["He was late. The weather was bad."],["ignored He was late. The weather was bad."]);
+// Right after a task, "and ..." goes on with it.
+await t(["And comment that her song her song is the best."],["run comment that her song her song is the best"]);
+await t(["And the second one too"],["ignored And the second one too"]);
+await t(["And the second one too"],["run the second one too"],{recent:true});
+// A name heard in pieces.
+await t(["~open YouTube and","~open YouTube and","Open Ash."],["open YouTube","open Ash"],{fails:["Ash"]});
+await t(["~open third","~open third","Open third post."],["open third","open third post","run open third post"],{fails:["third","third post"]});
 // Each part starts when the next one begins; the rest follows in order.
 const S1={starts:true};
 await t(["~open a blank page, then add","~open a blank page, then add a duck","Open a blank page, then add a duck image into that blank page."],["run open a blank page","run add a duck image into that blank page"],S1);

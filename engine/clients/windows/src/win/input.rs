@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GW_OWNER, GWL_STYLE, GetSystemMetrics, GetWindow, GetWindowLongW, WS_POPUP, GetWindowRect, GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WindowFromPoint,
 };
 
@@ -135,6 +135,35 @@ pub(super) fn step_aside(point: POINT) {
     }
 }
 
+/// A menu, panel or dialog of the program in front, over its own window
+/// (CapCut's are windows of their own). Another program's never counts.
+pub(super) fn own_popup(top: HWND, front: Foreground) -> bool {
+    if !owned_by(top, front.owner) {
+        return false;
+    }
+    let class = probe::class_name(top);
+    // The desktop and the taskbar belong to the same program as a folder.
+    if crate::winlist::is_taskbar(&class) || matches!(class.as_str(), "Progman" | "WorkerW") {
+        return false;
+    }
+    // GA_ROOTOWNER skips the owner of a window that is no WS_POPUP.
+    let first = |mut h: HWND| {
+        for _ in 0..8 {
+            // SAFETY: a plain query; no owner is an error.
+            match unsafe { GetWindow(h, GW_OWNER) } {
+                Ok(o) if !o.0.is_null() => h = o,
+                _ => break,
+            }
+        }
+        h
+    };
+    // SAFETY: a plain query on a window handle.
+    unsafe {
+        first(top) == first(probe::hwnd(front.window))
+            || GetWindowLongW(top, GWL_STYLE) as u32 & WS_POPUP.0 != 0
+    }
+}
+
 fn pointer_blocked(point: POINT) -> bool {
     step_aside(point);
     unsafe {
@@ -179,6 +208,30 @@ fn batch_hits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_popup_of_the_same_program_is_not_in_the_way() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        use windows::core::w;
+        let make = |style, owner: Option<HWND>| unsafe {
+            CreateWindowExW(Default::default(), w!("STATIC"), w!(""), style, 0, 0, 10, 10, owner, None, None, None).unwrap()
+        };
+        let main = make(WS_OVERLAPPEDWINDOW, None);
+        let (popup, dialog) = (make(WS_POPUP, None), make(WS_OVERLAPPEDWINDOW, Some(main)));
+        let other = make(WS_OVERLAPPEDWINDOW, None);
+        let pid = std::process::id();
+        let owner = TargetBinding { pid, start_time: probe::start_time(pid).unwrap() };
+        let front = Foreground { window: main.0 as isize, root: main.0 as isize, owner, bounds: [0., 0., 10., 10.] };
+        assert!(owned_by(popup, owner), "owner");
+        assert!(own_popup(dialog, front), "dialog");
+        assert!(own_popup(popup, front), "popup");
+        assert!(!own_popup(other, front), "a second main window is another place");
+        let foreign = Foreground { owner: TargetBinding { pid: 4, ..owner }, ..front };
+        assert!(!own_popup(popup, foreign), "another program's window is in the way");
+        for h in [popup, dialog, other, main] {
+            unsafe { DestroyWindow(h) }.unwrap();
+        }
+    }
 
     #[test]
     fn checks_cursor_and_each_mouse_destination_in_a_batch() {
@@ -417,7 +470,8 @@ impl WinInput {
                 if !cleanup && let Some(f) = expected {
                     let covered = |point| {
                         step_aside(point);
-                        unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT).0 as isize != f.window }
+                        let top = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+                        top.0 as isize != f.window && !own_popup(top, f)
                     };
                     let mut pt = POINT::default();
                     let cursor = unsafe { GetCursorPos(&mut pt) }.is_ok().then_some(pt);

@@ -121,6 +121,12 @@ def history_hint(history):
     )
 
 
+def said_in(b) -> str:
+    """Everything the user asked in one task, not only its first sentence."""
+    parts = getattr(getattr(b, "phrases", None), "items", [])
+    return ", then ".join(p.text for p in parts if p.state not in ("skipped", "ignored"))
+
+
 def insert_text(text):
     """What Insert types: one line, Unicode control and format characters
     (bidi overrides, zero-width marks, escapes) removed, whitespace collapsed."""
@@ -1145,13 +1151,13 @@ class Session:
             if picked != self.cfg.provider:
                 self.cfg = dataclasses.replace(self.cfg, provider=picked)
 
-    def remember(self, t, outcome):
+    def remember(self, t, outcome, said=""):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
         if not self.memory and not self.follows_up:
             self._history.clear()
             return
         _ = self.history  # expire first
-        self._history.append((time.monotonic(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
+        self._history.append((time.monotonic(), self.mode, (said or t.title)[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
     def turn_busy(self):
@@ -1425,7 +1431,7 @@ class Session:
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
-                self.remember(t, outcome)
+                self.remember(t, outcome, said_in(b))
                 if t.id in self.user_tasks and (store := self.learned()) is not None:
                     learned.LAST = learned.Last(t.title, result.status, learned.steps_from(b.confirmed))
                     self.learn_in_background(store, learned.LAST, outcome)

@@ -394,7 +394,7 @@ impl Accessibility for WinAx {
             let hit = WindowFromPoint(point);
             let top = GetAncestor(hit, GA_ROOT);
             let now = foreground();
-            let clear = top.0 as isize == f.window && now == Some(f);
+            let clear = (top.0 as isize == f.window || super::input::own_popup(top, f)) && now == Some(f);
             if !clear {
                 super::open::note_stale(f, now, top);
             }

@@ -23,7 +23,7 @@ const draw=()=>{
   const li=document.createElement("li");li.className=r.s;
   const add=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;li.append(e)};
   if(r.s==="ignored"){li.title="Not a command, so nothing was done. Click to do it.";li.onclick=()=>{rows=rows.filter(x=>x!==r);submit(r.t)}}
-  add("b",marks[r.s]);add("span",r.t);if(r.s==="now"&&busy)add("i",step);
+  add("b",marks[r.s]);add("span",r.t+(times.get(r.t)>1?"  ×"+times.get(r.t):""));if(r.s==="now"&&busy)add("i",step);
   return li;
  }));
  fit();
@@ -57,12 +57,16 @@ async function waitReady(){
 }
 
 // When a task last ended with something said, maybe a question.
-let asked=-1e9;
+let asked=-1e9, ended=-1e9;
+// Said again before it was done: counted on its row, not done twice.
+let times=new Map();
 let adding=Promise.resolve();
 async function submit(task,done=[]){
  task=task.trim();
  if(!task)return;
  if(busy){
+  const twin=rows.find(r=>(r.s==="now"||r.s==="waiting")&&hear.same(r.t,task));
+  if(twin){times.set(twin.t,(times.get(twin.t)||1)+1);draw();return}
   // Mid-task: it waits for what was said before it.
   rows.push({t:task,s:"waiting"});draw();
   const add=async()=>{
@@ -82,7 +86,7 @@ async function submit(task,done=[]){
   adding=adding.then(add);
   return;
  }
- busy=true;stopped=false;preloaded="";
+ busy=true;stopped=false;preloaded="";times=new Map();
  let rest=[];
  document.body.classList.add("busy");
  $("task").placeholder="Add a message…";
@@ -113,7 +117,10 @@ async function submit(task,done=[]){
  finally{
   rest=await invoke("leftover").catch(()=>[]);
   clearInterval(timer);tick();
-  busy=false;document.body.classList.remove("busy");
+  busy=false;ended=performance.now();document.body.classList.remove("busy");
+  // Said once more just as it was done: that is not a second request.
+  const last=rows.findLast(r=>r.s==="now"||r.s==="done");
+  if(ok&&last)rest=rest.filter(t=>!hear.same(t,last.t));
   $("task").placeholder="Control computer";
   for(const r of rows)if(ok&&r.s==="now")r.s="done";
   draw();
@@ -192,6 +199,9 @@ const speechIn=new Speech({
  hear:(text,site)=>hear(text,searchable,site),
  busy:()=>busy,
  asked:()=>performance.now()-asked<RECENT_MS,
+ recent:()=>performance.now()-ended<15000,
+ from:text=>hear.from(text,searchable),
+ nice:hear.nice,
  open:async c=>{
   if(busy)return false;
   const r={t:c.t,s:"now"};

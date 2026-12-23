@@ -32,9 +32,10 @@ _ADDS = re.compile(
     r"(?:open|mở|launch|search|look up|find|tìm|close|đóng|tắt|bật|turn|play|phát|pause|stop|click|bấm|nhấn|press|"
     r"type|gõ|write|viết|send|gửi|nhắn|reply|trả lời|say|text|message|call|gọi|copy|paste|move|delete|xóa|xoá|remove|"
     r"create|tạo|make|add|thêm|scroll|cuộn|go|vào|show|check|xem|read|đọc|download|tải|upload|save|lưu|change|đổi|set|"
-    r"switch|chuyển|rename|import|zoom|duplicate|undo|redo|select|chọn|drag|resize|rotate|put|sửa)\b",
+    r"switch|chuyển|rename|import|zoom|comment|like (?:this|that|it|the|his|her)|share|split|cut|bình luận|chia|cắt|duplicate|undo|redo|select|chọn|drag|resize|rotate|put|sửa)\b",
     re.I,
 )
+SAME = re.compile(r"\b(?:same|repeat(?:s|ed)?|already|duplicate|again)\b", re.I)
 NOT_FOR_ME = re.compile(r"\bnot (?:for|to) (?:me|skyagent)\b", re.I)
 MARK = {"done": "done", "now": "DOING NOW", "waiting": "waiting", "skipped": "skipped", "ignored": "not for you"}
 
@@ -101,7 +102,7 @@ class Phrases:
                 return f"the user clicked part {n}: it is meant for you"
             self.items[n - 1].state = "ignored"
             return None
-        if n == len(self.items):
+        if n == len(self.items) and (n == 1 or not SAME.search(reason)):
             return "that is the last thing the user said, so nothing replaced it"
         self.items[n - 1].state = "skipped"
         return None

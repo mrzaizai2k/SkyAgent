@@ -2,7 +2,7 @@
 // Only `open` and `search` may run early; everything else is left as said.
 (root=>{
 const B="(?<![\\p{L}\\p{N}])", E="(?![\\p{L}\\p{N}])";
-const VERB="open|mở|launch|search|look up|find|tìm(?: kiếm)?|close|đóng|tắt|bật|turn|play|phát|pause|stop|click|bấm|nhấn|press|type|gõ|write|viết|send|gửi|nhắn|reply|trả lời|say|text|message|call|gọi|copy|paste|move|delete|xóa|xoá|remove|create|tạo|make|add|thêm|scroll|cuộn|go|vào|show|check|xem|read|đọc|download|tải|upload|save|lưu|change|đổi|set|switch|chuyển|rename|import|zoom|wait|duplicate|undo|redo|select|chọn|drag|resize|rotate|put|sửa";
+const VERB="open|mở|launch|search|look up|find|tìm(?: kiếm)?|close|đóng|tắt|bật|turn|play|phát|pause|stop|click|bấm|nhấn|press|type|gõ|write|viết|send|gửi|nhắn|reply|trả lời|say|text|message|call|gọi|copy|paste|move|delete|xóa|xoá|remove|create|tạo|make|add|thêm|scroll|cuộn|go|vào|show|check|xem|read|đọc|download|tải|upload|save|lưu|change|đổi|set|switch|chuyển|rename|import|zoom|wait|duplicate|undo|redo|select|chọn|drag|resize|rotate|put|sửa|comment|like (?:this|that|it|the|his|her)|share|split|cut|bình luận|chia|cắt";
 // Command words that are not also part of a name ("Downloads", "Play Store").
 const NEXT="open|mở|search|find|tìm|close|đóng|click|bấm|type|gõ|send|gửi|nhắn|scroll|cuộn";
 const FILL="hello|hi|hey|alo|ok(?:ay)?|uh+|um+|hm+|er+|oh|ah|so|well|please|now|ờ|à|ừ|ơ|rồi|and|then|và|sau đó|(?:can|could|would|will) you(?: please)?|i (?:want|need) (?:you )?to|you (?:should|need to|have to)|(?:tôi|mình|em|anh) (?:muốn|cần)(?: bạn)?(?= (?:VERB))|bạn hãy|help me(?: to)?|giúp (?:tôi|mình|em|anh)|hãy|skyagent|sky agent";
@@ -77,6 +77,25 @@ function search_on(one,site,searchable){
  if(!site||!q||q.length>120||/^(?:it|this|that|nó)$/iu.test(q))return;
  one.kind="search";one.q=q;one.site=site;
 }
+// "send the comment" and "Okay, can you just send the comments?" ask for one thing.
+const SMALL=re(`${B}(?:ok|okay|oh|yeah|yes|so|just|please|now|and|then|also|can|could|would|will|you|the|a|an|this|that|these|those|for|me|to|i|want|need|rồi|và|giúp|hãy|bạn|tôi|mình|em|anh|cái|đi|nhé|nha|với)${E}`,"giu");
+// What people really say twice because they want it twice.
+const TWICE=re(`${B}(?:scroll|zoom|next|previous|back|forward|undo|redo|bigger|smaller|larger|louder|quieter|higher|lower|faster|slower|more|less|again|another|new|duplicate|press|click|skip|volume|cuộn|tiếp|nữa|lại|thêm|mới|hoàn tác|nhân đôi|bấm|nhấn|to hơn|nhỏ hơn|tăng|giảm)${E}`);
+const core=t=>t.toLowerCase().replace(SMALL," ").match(/[\p{L}\p{N}]+/gu)?.map(w=>w.length>3?w.replace(/s$/,""):w).join(" ")||"";
+hear.same=(a,b)=>{const x=core(a);return !!x&&x===core(b)&&!TWICE.test(a)&&!TWICE.test(b)};
+// Said to be polite, and nothing to do.
+const NICE="ok(?:ay)?|oh|ah|uh+|um+|yeah|yep|thanks(?: a lot)?|thank you(?: (?:so|very) much)?|great(?: job)?|good(?: job)?|nice|cool|perfect|awesome|alright|all right|got it|well done|cảm ơn(?: (?:bạn|em|nhé|nha|nhiều))*|tốt(?: lắm)?|được rồi|hay quá|ổn(?: rồi)?|ừ|ờ|à";
+const nice=re(`^[\\s,.…!?]*(?:(?:${NICE})${E}[\\s,.…!?]*)+`);
+hear.nice=t=>{const m=t.match(nice);return !!m&&m[0].length===t.length};
+// From the first sentence that asks for something: "That's fine. Remove my tabs."
+hear.from=(t,...more)=>{
+ const s=t.split(/(?<=[.!?…])\s+/u);
+ for(let i=0;i<s.length;i++){
+  const c=hear(s[i],...more)[0];
+  if(c&&(c.verb||c.sorry))return s.slice(i).join(" ");
+ }
+ return "";
+};
 root.hear=hear;
 if(typeof module!=="undefined")module.exports=hear;
 })(typeof window==="undefined"?globalThis:window);

@@ -71,6 +71,7 @@ def test_phrases_wait_and_a_correction_interrupts(monkeypatch):
     b.phrases = Phrases("open canva")
     b.add_message("import the dock")
     assert not b.interrupted.is_set() and "part 2 [waiting]: import the dock" in b.task
+    b._unread = 0  # a new plan read it
     b.add_message("okay close the canvas tab")
     assert not b.interrupted.is_set()
     b.add_message("uh no remove it, search for quy nhon")
@@ -222,3 +223,82 @@ def test_done_is_not_believed_when_the_typing_never_ran(monkeypatch):
     monkeypatch.setattr(SessionBrain, "raw", cancelled)
     b, _, _ = scenario(monkeypatch, ["press tab"], {})
     assert b._lost_text == "hello"
+
+
+def test_two_waiting_requests_give_one_new_plan(monkeypatch):
+    monkeypatch.setattr(SessionBrain, "phrases_changed", Brain.phrases_changed)
+    b, _, _ = scenario(monkeypatch, ["press tab"], {})
+    b.interrupted.clear()
+    b.phrases, b._unread = Phrases("open canva"), 0
+    b.add_message("then add a duck image")
+    assert not b.interrupted.is_set()
+    b.add_message("and duplicate it")
+    assert b.interrupted.is_set() and b._message_interrupt and "one plan for everything" in b.feedback[-1]
+    # Read by the new plan: the next one waits its turn again.
+    b.interrupted.clear()
+    b._unread = 0
+    b.add_message("and zoom in")
+    assert not b.interrupted.is_set()
+
+
+def test_a_long_wait_ends_when_the_user_says_more(monkeypatch):
+    from freefall.server import steer
+
+    monkeypatch.setattr(steer, "NEWS_S", 0.0)
+    b, pc, _ = with_message(monkeypatch, "and open the folder Image", ['expect "Search Results" 60', "press tab"])
+    assert pc.ran == [] and b.interrupted.is_set() and "the wait ended" in b.feedback[-1] and b.plans == 0
+
+
+def test_the_last_part_can_repeat_an_earlier_one():
+    p = Phrases("send the comment")
+    p.add("send it in the chat now")
+    assert p.skip(2, "same request as 1, already sent") is None and p.waiting() == []
+    assert Phrases("send the comment").skip(1, "already sent")
+
+
+def test_a_paste_counts_as_typing(monkeypatch):
+    raw = SessionBrain.raw
+
+    async def lost(self, lines):
+        self._lost_text = "hello"
+        await raw(self, lines)
+
+    monkeypatch.setattr(SessionBrain, "raw", lost)
+    b, pc, _ = scenario(monkeypatch, ["press ctrl+v"], {}, start=[("AXTextField", "Message")])
+    assert pc.ran == ["press ctrl+v"] and b._lost_text == ""
+
+
+def test_the_log_hides_long_numbers():
+    from freefall.tasklog import redact
+
+    assert redact("my phone number is 0912345678") == "my phone number is (number)"
+    assert redact("call 0912 345 678 or +84912345678") == "call (number) or (number)"
+    for kept in ("drag 1360 826 1176 585", "open 2026-12-23 at 11:35", "press #158", "Facebook - Memory usage - 519 MB"):
+        assert redact(kept) == kept
+
+
+def test_the_same_step_is_sent_back_once_then_the_user_decides(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from freefall.config import Config
+    from freefall.safety.gate import Verdict
+    from freefall.safety.judge import Judgement
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), AsyncMock())
+        gate, s.cmd_id = s.brain().gate, "c_000000000001"
+        gate.judge_provider = object()
+        gate.typing_undoable = gate.focus_ok = AsyncMock(return_value=False)
+        gate.look = AsyncMock(return_value=Judgement("unsure", "Send it to the chat?"))
+        s.request = AsyncMock(return_value=True)
+        cmd = parse_line("press return", width=9, height=9)
+        first = await gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6"))
+        asked = s.request.await_count
+        second = await gate.ask(cmd, Verdict("confirm", "risk 1.00 >= 0.6"))
+        await s.close()
+        return first, asked, second, s.request.await_count
+
+    assert asyncio.run(run()) == (False, 0, True, 1)

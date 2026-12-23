@@ -528,7 +528,7 @@ class Brain:
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
-        self._unread = False  # said after the running plan was asked for
+        self._unread = 0  # said after the running plan was asked for
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
         # strokes started, move points in the stroke held now, and whether a
@@ -613,13 +613,24 @@ class Brain:
         self.phrases.add(text)
         self.phrases_changed()
         n = len(self.phrases.items)
-        self._unread = True
+        self._unread += 1
         # Once somebody else was heard talking, unclear words no longer stop the
         # work each time; the next plan still reads them.
         others = any(p.state == "ignored" for p in self.phrases.items) and not is_correction(text)
-        replan = not adds(text) and not others
-        self._log("message", part=n, text=text, how="plans again" if replan else "waits its turn")
-        if replan:
+        more = adds(text)
+        replan = not more and not others
+        # Two or more waiting: one new plan for all of them, not one after another.
+        stacked = more and self._unread >= 2
+        how = "plans again" if replan else "one new plan for all that waits" if stacked else "waits its turn"
+        self._log("message", part=n, text=text, how=how)
+        if stacked:
+            self.feedback.append(
+                f"The user said more while you worked (up to part {n}). The rest of your plan was stopped and did NOT run. "
+                "Read all parts, then write one plan for everything that is left, from the current screen."
+            )
+            self._message_interrupt = True
+            self.interrupt("message")
+        elif replan:
             self.feedback.append(
                 f"Part {n} was just said: {text!r}. Decide what it is. If it only adds something, finish the part you "
                 f"were doing, then do part {n}. If it corrects or cancels a part that is not done yet, write skip for that "

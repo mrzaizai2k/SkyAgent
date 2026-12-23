@@ -32,6 +32,7 @@ LOADING_S = 6.0  # after open, or a line that may load an app or page
 LOOK_S = 8.0
 CLOSING_S = {"closed": 2.5, "quit": 10.0}  # an app needs a moment to end
 MAX_LOOKS = 5
+NEWS_S = 3.0  # a long wait goes on this long after the user said more
 REST_S = 0.35  # a picture unchanged this long is at rest
 # Pressed by name through Windows; anything else gets a real click on it.
 PRESSED = {
@@ -458,6 +459,15 @@ class Steering:
                 if self._stopping():
                     return self._not_run(cmd)
                 f, gone = self.ring.newest() or f, self.clock.now() - began
+                if asked and self._unread and gone >= NEWS_S:
+                    # A long wait may be for something nobody wants any more.
+                    self._steered(cmd, timing, "stopped waiting: the user said more")
+                    self.feedback.append(
+                        f"The user said more while you waited for {quote(cmd.args['text'])}, so the wait ended and the rest "
+                        "of the plan did NOT run. Read all parts and plan again; wait again only if it is still needed."
+                    )
+                    self._message_interrupt = True
+                    return self.interrupt("message")
                 table = None
                 if self.elements is not None and f is not None:
                     table = await self.elements.wait_for(f.seq, f.width, f.height, 0.02, self._since(f, after))
@@ -618,7 +628,7 @@ expect "Teams" closed     (Windows itself checks that this app has no open windo
 - After choosing Quit in the tray menu, write expect "Teams" quit and then done, in the same reply. Write the app's name exactly.
 - The user's names may have typos. Every word of a name counts: when a longer name on screen fits all the words, even misspelled, it is that one and not a shorter name that leaves a word out.
 - The user often speaks: words may be misheard (dock for doc, dog for doc, thread for Threads), with fillers and changes of mind. Read what they mean from the task and the screen. Words that make no sense in English are often a Vietnamese name, a place or a brand written as it sounds (sigh gone is Sài Gòn, da nung is Đà Nẵng, tick talk is TikTok): work out the real name and use that, spelled properly, in searches and in what you type.
-- When the task lists parts, do them one after another. Before the first line of part 2 write the line part 2: it says part 1 is finished, and it is refused while an earlier part is not done. Then part 3, and so on. If a later part replaces one that is not done yet, write skip 1 "replaced by 2" and do not do it. If it changes one that is already done, change that result (select only the old text, never everything when there is more, and type the new over it, never after it); never unsend or resend a message, ask instead. The microphone also hears other people and videos: a part that asks you for nothing and answers no question of yours (small talk, family, a story, news) gets skip 2 "not for me". Never type, search or send such words: a part is text to write only when the user asked you to write it. Close things only when their part comes. Write done only after the last part.
+- When the task lists parts, read them all first: a sentence may be cut into two parts (join them), repeat another (skip 3 "same as part 1") or be done already (skip 3 "already done"). Then write one plan for ALL parts that are left, in this one reply, in the user's order. Never do anything twice because it was said twice, above all never send a message again. Before the first line of part 2 write the line part 2: it says part 1 is finished, and it is refused while an earlier part is not done. Then part 3, and so on. If a later part replaces one that is not done yet, write skip 1 "replaced by 2" and do not do it. If it changes one that is already done, change that result (select only the old text, never everything when there is more, and type the new over it, never after it); never unsend or resend a message, ask instead. The microphone also hears other people and videos: a part that asks you for nothing and answers no question of yours (small talk, family, a story, news) gets skip 2 "not for me". Never type, search or send such words: a part is text to write only when the user asked you to write it. Close things only when their part comes. Write done only after the last part.
 - A new folder or a rename opens a small box with the old name selected: type the new name and \\n in one type line, without #N, which would add to the old name.
 - "it", "that", "no wait, Friday" are about what you did in this conversation. When that thing was never made or found, do not pick something similar the user already had, and never change or delete an item of theirs that they did not name: write say "..." with what is missing and end your reply.
 - The user's words are the plan: do their steps, in their order, and add none of your own. Stop when the last one is done.

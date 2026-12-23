@@ -277,6 +277,8 @@ class WireGate(SafetyGate):
             is True
         )
 
+    sent_back: frozenset[str] = frozenset()  # steps the planner already got back once
+
     async def look(self, cmd, step, verdict):
         """Ask the model about the step on a picture taken after the last line."""
         s = self.s
@@ -299,7 +301,7 @@ class WireGate(SafetyGate):
                 reason=verdict.reason,
                 frame=frame,
                 taught=store.rules_text() if (store := s.learned()) else "",
-                before=next((q for q, _, user in reversed(s.history) if user), "")
+                before=next((f"{q} -> {a}" for q, a, user in reversed(s.history) if user), "")
                 if getattr(s, "follows_up", False)
                 else "",
             )
@@ -344,8 +346,10 @@ class WireGate(SafetyGate):
                 # Not run in both cases. The planner gets the reason and can put
                 # it right; the user is asked when that does not help.
                 fixable = looked.verdict == "wrong_target" or (looked.verdict == "unsure" and looked.say)
-                if fixable and self.redirects < MAX_REDIRECTS:
+                # Once: the same step refused again and again helps nobody.
+                if fixable and cmd.raw not in self.sent_back and self.redirects < MAX_REDIRECTS:
                     self.redirects += 1
+                    self.sent_back = self.sent_back | {cmd.raw}
                     self.redirect = looked.say or "it would act in the wrong place"
                     await s.label("Working")
                     return False
@@ -969,6 +973,18 @@ class SessionBrain(Steering, Brain):
             return await self._click_on(el, cmd, timing)
         if self.steering and error and str(error).startswith(("uia:", "bad_command", "element_disabled")):
             return await self._retry_miss(frame)
+        if (
+            self.steering and cmd.verb in ("type", "el_type") and str(error).startswith("off_target_window")
+            and self._recoveries < MAX_RECOVERIES
+        ):
+            self._recoveries += 1
+            self._done_summary, self._refused_turn = None, True
+            self.interrupt("command rejected")
+            self.feedback.append(
+                "Another window came to the front while you typed, so only part of the text may be there, or none. "
+                "Look at the box first: go back to it, clear what is there of this text, and type it once."
+            )
+            return
         if error == "no_frame_mapping":
             error = "stale_target"  # planned from a picture the client no longer keeps
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
@@ -1006,8 +1022,8 @@ class SessionBrain(Steering, Brain):
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
-            if cmd.verb in ("type", "el_type"):
-                self._lost_text = ""
+            if cmd.verb in ("type", "el_type") or cmd.verb == "press" and "v" in cmd.args.get("keys", ()):
+                self._lost_text = ""  # typed, or pasted
             self.note_ran(cmd)
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
@@ -1079,7 +1095,7 @@ class SessionBrain(Steering, Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
-        self._unread = False  # this plan reads all that was said
+        self._unread = 0  # this plan reads all that was said
         self._unchecked = False  # this plan is made from a new look at the screen
         self._before = self._seen = None
         result = await super()._turn(turn)
