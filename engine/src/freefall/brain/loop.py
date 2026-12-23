@@ -623,9 +623,11 @@ class Brain:
             self.feedback.append(
                 f"Part {n} was just said: {text!r}. Decide what it is. If it only adds something, finish the part you "
                 f"were doing, then do part {n}. If it corrects or cancels a part that is not done yet, write skip for that "
-                f'part ("replaced by {n}") first. If what it corrects is already done, change that result: select the old '
-                "text and type the new over it, never after it; a message already sent stays, ask the user. If it was "
-                f'clearly said to somebody else, write skip {n} "not for me" and go on. '
+                f'part ("replaced by {n}") first. If what it corrects is already done, change that result: select only the '
+                "old text (never everything, when there is more) and type the new over it, never after it; a message "
+                "already sent stays, ask the user. If it asks you for nothing and answers no question of yours, it was "
+                f'said to somebody else: write skip {n} "not for me" and go on. Never type, search or send such words: only '
+                "what the user asked you to write is text to write. "
                 "Look at the current screen and continue from there."
             )
             self._message_interrupt = True
