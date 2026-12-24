@@ -228,7 +228,43 @@ const BROWSERS: &[(&str, &str)] = &[
     ("firefox", "firefox.exe"),
     ("opera", "opera.exe"),
     ("brave", "brave.exe"),
+    ("vivaldi", "vivaldi.exe"),
 ];
+
+/// "browser" is no app's name: it is the browser the user has open. Without
+/// this it went to the one app whose name ends in that word ("Opera Browser").
+pub(super) fn means_browser(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let name = ["the ", "my "].iter().find_map(|p| name.strip_prefix(p)).unwrap_or(&name);
+    matches!(name, "browser" | "web browser" | "internet browser" | "current browser" | "trình duyệt" | "trình duyệt web")
+}
+
+/// The browser window the user is in, or was in last, and its program.
+/// Not a web app that was installed from a browser.
+fn browser_in_use() -> Option<(HWND, String)> {
+    app_windows().find_map(|w| {
+        let pid = winlist::owner(&w).0;
+        let path = probe::image_path(pid)?;
+        let exe = path.rsplit('\\').next()?.to_lowercase();
+        let h = probe::hwnd(w.hwnd);
+        let known = BROWSERS.iter().any(|(_, e)| *e == exe) && !is_helper(w.hwnd);
+        (known && !window_app_id(h, pid).to_lowercase().contains("_crx_")).then_some((h, path))
+    })
+}
+
+/// The name of the browser in use, else of the default one.
+pub(super) fn browser_name() -> Option<&'static str> {
+    let exe = match browser_in_use() {
+        Some((_, path)) => path.rsplit('\\').next()?.to_lowercase(),
+        None => default_browser()?,
+    };
+    BROWSERS.iter().find(|(_, e)| *e == exe).map(|(n, _)| *n)
+}
+
+/// A web address that may be handed to a program as its only argument.
+fn safe_address(url: &str) -> bool {
+    !url.contains(['"', '\'', '\\', '<', '>', '`', ' ']) && !url.chars().any(char::is_control)
+}
 
 /// `Edge https://example.com`: that browser's program and the address, which
 /// is its only argument.
@@ -456,7 +492,7 @@ fn pick<'a>(apps: &'a [(String, String)], name: &str) -> Option<(&'a str, &'a st
         n if n.starts_with(&format!("{want} ")) => Some(2),
         _ => None,
     };
-    if want.is_empty() {
+    if want.is_empty() || means_browser(want) {
         return None;
     }
     apps.iter()
@@ -618,9 +654,27 @@ pub fn open_behind(name: &str) -> Result<Option<isize>, String> {
     on_shell_thread(move || {
         let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = None;
-        let (target, web) = if let Some(r) = fixed(&name) {
+        let mut address = None;
+        let mut browser = None;
+        let (target, web) = if means_browser(&name) {
+            if let Some((h, _)) = browser_in_use() {
+                raise_behind(h);
+                return Ok(Some(h.0 as isize));
+            }
+            (default_browser().ok_or("open_not_found")?, false)
+        } else if let Some(r) = fixed(&name) {
             let (kind, target) = r?;
-            (target, kind == "url")
+            let used = if kind == "url" && safe_address(&target) { browser_in_use() } else { None };
+            if kind == "url" {
+                browser = used.as_ref().and_then(|(_, p)| p.rsplit('\\').next().map(str::to_lowercase)).or_else(default_browser);
+            }
+            match used {
+                Some((_, path)) => {
+                    address = Some(HSTRING::from(target));
+                    (path, true)
+                }
+                None => (target, kind == "url"),
+            }
         } else {
             let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
             let (shown, id) = pick(&apps, &name).filter(|(shown, _)| same_app(shown, &name)).ok_or("open_not_found")?;
@@ -635,12 +689,13 @@ pub fn open_behind(name: &str) -> Result<Option<isize>, String> {
         *started = Some(Started { id: app.unwrap_or_default(), at: Instant::now(), before: before.clone() });
         drop(started);
         // SAFETY: the target is one of ours: a web address, a folder or an
-        // entry of the Start menu's own list. No arguments.
-        let code = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNOACTIVATE) };
+        // entry of the Start menu's own list. The only argument is a checked web address.
+        let arguments = address.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr()));
+        let code = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), arguments, None, SW_SHOWNOACTIVATE) };
         if code.0 as isize <= 32 {
             return Err(format!("open: Windows could not open it (code {})", code.0 as isize));
         }
-        let browser = if web { default_browser() } else { None };
+        let browser = browser.filter(|_| web);
         let at = Instant::now();
         while at.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(40));
@@ -681,8 +736,23 @@ fn launch(name: &str) -> Result<&'static str, String> {
     let (kind, target) = if let Some((exe, url)) = in_browser(name) {
         address = Some(HSTRING::from(url));
         ("url", exe.to_string())
+    } else if means_browser(name) {
+        if let Some((h, _)) = browser_in_use()
+            && (unsafe { GetForegroundWindow() } == h || bring_forward(h))
+        {
+            return Ok("app");
+        }
+        ("app", default_browser().ok_or("open_not_found")?)
     } else if let Some(r) = fixed(name) {
-        r?
+        let (kind, target) = r?;
+        // A page opens in the browser the user is in.
+        match browser_in_use().filter(|_| kind == "url" && safe_address(&target)) {
+            Some((_, path)) => {
+                address = Some(HSTRING::from(target));
+                (kind, path)
+            }
+            None => (kind, target),
+        }
     } else {
         let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
         let new = wants_new(name).and_then(|n| pick(&apps, n));
@@ -742,7 +812,7 @@ fn launch(name: &str) -> Result<&'static str, String> {
 pub fn open_named(name: &str) -> Result<&'static str, String> {
     let name = name.to_string();
     on_shell_thread(move || {
-        if fixed(&name).is_none() {
+        if fixed(&name).is_none() && !means_browser(&name) {
             let apps = apps().map_err(|e| format!("open: app list: {e}"))?;
             pick(&apps, &name).filter(|(shown, _)| same_app(shown, &name)).ok_or("open_not_found")?;
         }
@@ -797,6 +867,13 @@ mod tests {
         assert_eq!(pick(&apps, "chrome"), Some(("Google Chrome", "Chrome")));
         assert_eq!(pick(&apps, "Zalo"), Some(("Zalo", "z")));
         assert_eq!(pick(&apps, "Run"), None);
+        let opera = vec![("Opera Browser".to_string(), "o".to_string())];
+        for name in ["browser", "the browser", "Browser", "trình duyệt"] {
+            assert!(means_browser(name) && pick(&opera, name).is_none(), "{name}");
+        }
+        assert!(!means_browser("Opera Browser") && !means_browser("browser history"));
+        assert_eq!(pick(&opera, "Opera"), Some(("Opera Browser", "o")));
+        assert!(safe_address("https://www.google.com/search?q=a%20b") && !safe_address("https://x.com/ --flag"));
         assert_eq!(fixed("C:\\Windows"), Some(Ok(("folder", "C:\\Windows".into()))));
         for bad in ["C:\\Windows\\..", "\\\\pc\\share", "C:\\no such folder", "C:\\Windows\\explorer.exe", "C:"] {
             assert!(matches!(fixed(bad), Some(Err(_))), "{bad}");
@@ -873,6 +950,13 @@ mod tests {
             let found = pick(&apps, name).map(|(shown, id)| (shown, running(shown, id).is_some()));
             println!("{name}: {found:?}");
         }
+    }
+
+    /// Which browser "browser" means now; changes nothing.
+    #[test]
+    #[ignore = "prints what is open on this PC"]
+    fn shows_the_browser_in_use() {
+        println!("in use {:?}, name {:?}, default {:?}", browser_in_use().map(|b| b.1), browser_name(), default_browser());
     }
 
     /// Looks a folder up on this PC; opens nothing.

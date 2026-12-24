@@ -15,7 +15,7 @@ from .steer import _plain
 
 LOOSE = 0.6  # a name may be used on a page that scrolled: its own place is compared as well
 _FILLER = re.compile(
-    r"^(?:(?:okay|ok|please|now|hey|yeah|good|can you|could you|just|giúp tôi|làm ơn)[\s,]+)+"
+    r"^(?:(?:okay|ok|please|now|hey|yeah|good|great|cool|no|i mean|can you|could you|just|giúp tôi|làm ơn)[\s,.]+)+"
     r"|(?:[\s,]+(?:please|for me|now|đi|giúp tôi|cho tôi|nhé))+$", re.I,
 )
 _VERB = re.compile(
@@ -34,20 +34,40 @@ _NTH = {
 }
 _KINDS = {
     "chat": "chat", "conversation": "chat", "message": "chat", "đoạn chat": "chat", "tin nhắn": "chat", "cuộc trò chuyện": "chat",
-    "tab": "tab", "video": "video", "post": "post", "bài viết": "post", "bài": "post",
+    "tab": "tab", "link": "link", "result": "link", "liên kết": "link", "video": "video", "post": "post", "bài viết": "post", "bài": "post",
 }
 _nth, _kinds = ("|".join(sorted(map(re.escape, d), key=len, reverse=True)) for d in (_NTH, _KINDS))
 _ORDER_EN = re.compile(rf"^(?:the\s+|my\s+)?({_nth})\s+({_kinds})$", re.I)
 _ORDER_VI = re.compile(rf"^({_kinds})\s+({_nth})$", re.I)
 _CHAT = re.compile(r"^(?:the\s+|my\s+)?(?:(?:group\s+)?(?:chat|conversation)(?:\s+(?:with|of|named|called))?|đoạn chat(?:\s+với)?)\s+(.+)$", re.I)
 _CHAT_END = re.compile(r"^(?:the\s+)?(.+?)\s+(?:group\s+)?(?:chat|conversation)$", re.I)
-_TAB_END = re.compile(r"^(?:the\s+)?(.+?)\s+tab$|^tab\s+(.+)$", re.I)
+_TAB_END = re.compile(r"^(?:the\s+)?(.+?)\s+(?:tab|page|website|site)$|^(?:tab|trang)\s+(.+)$", re.I)
+_SOME_CHAT = re.compile(r"^(?:the|that|this)\s+(?:chat|conversation|message|link)$", re.I)
+_SWITCH = re.compile(r"^(?:switch|change|go|chuyển)\b", re.I)
 
 
 def by_order(text: str) -> bool:
-    """\"open the second chat\": never the name of an app."""
-    m = _VERB.match(_FILLER.sub("", " ".join(text.split()).strip(" .!")).strip(" .!"))
-    return bool(m and (_ORDER_EN.match(m[1]) or _ORDER_VI.match(m[1])))
+    """\"open the second chat\", "open the chat": never the name of an app."""
+    m = _VERB.match(_bare(text))
+    return bool(m and (_ORDER_EN.match(m[1]) or _ORDER_VI.match(m[1]) or _SOME_CHAT.match(m[1])))
+
+
+def _bare(text: str) -> str:
+    said = " ".join(text.split()).strip(" .!")
+    while (shorter := _FILLER.sub("", said).strip(" .!")) != said:
+        said = shorter
+    return said
+
+
+def tab_named(text: str) -> str:
+    """"go back to the Gemini Live page": the tab's name, or ""."""
+    said = _bare(text)
+    m = _VERB.match(said)
+    if not m or len(said) > 80 or _MANY.search(said) or _ORDER_EN.match(m[1]) or _ORDER_VI.match(m[1]):
+        return ""
+    if c := _TAB_END.match(m[1]):
+        return re.sub(r"^my\s+", "", c[1] or c[2], flags=re.I)
+    return re.sub(r"^(?:the|my)\s+", "", m[1], flags=re.I) if _SWITCH.match(said) else ""
 
 
 def _one(things: list[Thing], said: str) -> Thing | None:
@@ -64,9 +84,7 @@ def _one(things: list[Thing], said: str) -> Thing | None:
 
 def choose(text: str, things: list[Thing]) -> tuple[Thing | None, list[Thing]]:
     """(the thing meant, the rows its place in the order depends on)."""
-    said = " ".join(text.split()).strip(" .!")
-    while (shorter := _FILLER.sub("", said).strip(" .!")) != said:
-        said = shorter
+    said = _bare(text)
     m = _VERB.match(said)
     if not m or len(said) > 80 or _MANY.search(said):
         return None, []

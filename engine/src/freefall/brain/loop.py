@@ -1612,6 +1612,10 @@ class Brain:
         if self.stops_on_refused_line and (cmd.verb in MUTATING or cmd.verb == "release"):
             self.killswitch.trigger(why)
 
+    def wrong_place(self, instruction: str, x: int, y: int) -> str:
+        """Why a click there cannot be what the instruction names, or ""."""
+        return ""
+
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
         """Hand one instruction to the pointer lane; gate and run each line it returns."""
         timing.extra["verdict"] = "allow"
@@ -1656,6 +1660,10 @@ class Brain:
                         "If that is the right one, use its name; otherwise say more exactly where the target is."
                     )
                     self._log("check", text=f"Dexter aimed at {other[:80]!r}: not clicked")
+                    return False
+                if why := self.wrong_place(instruction, sub.args["x"], sub.args["y"]):
+                    self.feedback.append(why)
+                    self._log("check", text="Dexter aimed outside the open chat: not clicked")
                     return False
             sub_index += 1
             now = self.clock.now()

@@ -46,6 +46,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
+from . import area
 from .steer import FAST_HINT, STEER_PROMPT
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
@@ -1210,21 +1211,14 @@ class Session:
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
-        # A thing on a web page that is known already: clicked at once.
+        # A tab by name, or a thing on a web page that is known already: clicked
+        # at once. What Windows calls them is read in `quick_place`: its names
+        # come in as messages, and none is taken in while this one is handled.
         if user and not self.maybe and routine is None and key is None and provider is None and self.screen_drive:
-            if self.pages is not None and page_memory.on():
-                found = await asyncio.to_thread(quick.answer, self.pages, text, self.ring.newest())
-                if found:
-                    thing, x, y = found
-                    f = self.ring.newest()
-                    table = await self.elements.wait_for(f.seq, f.width, f.height, 0.6)
-                    where = quick.exact(table, thing, x, y, f.height)
-                    # A row of a list must be where Windows has it, too.
-                    if where is None and table is not None and thing.kind in ("chat", "tab"):
-                        found = None
-                    x, y = where or (x, y)
-                if found:
-                    return self.start_instant(text, instant.Intent("page", text=thing.name, dx=x, dy=y), mode, decider, user=user)
+            if name := quick.tab_named(text):
+                return self.start_instant(text, instant.Intent("tab", text=name), mode, decider, user=user)
+            if await self.known_place(text):
+                return self.start_instant(text, instant.Intent("page"), mode, decider, user=user)
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
@@ -1234,7 +1228,8 @@ class Session:
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             intent = instant.match(
-                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app,
+                glide=self.follows_up and self.screen_drive,
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -1556,6 +1551,137 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    async def names_now(self, limit=0.6):
+        """What Windows names on the newest picture, or None."""
+        f = self.ring.newest()
+        if f is None or self.elements is None:
+            return None
+        # Names are read a moment after a picture: an earlier one of the same window will do.
+        front, since = f.meta.get("foreground"), f.seq
+        for old in reversed(self.ring.frames()):
+            if old.meta.get("foreground") != front:
+                break
+            since = old.seq
+        return await self.elements.wait_for(f.seq, f.width, f.height, limit, since)
+
+    async def known_place(self, text):
+        """(thing, x, y) on a page the memory knows, or None."""
+        if self.pages is None or not page_memory.on():
+            return None
+        return await asyncio.to_thread(quick.answer, self.pages, text, self.ring.newest())
+
+    async def quick_place(self, text, intent):
+        """Where to click for a tab or a thing that is known, else None: the
+        planner looks. Windows' own names say where exactly."""
+        table = await self.names_now(1.0)
+        if intent.kind == "tab" and len(found := area.tabs(table, intent.text)) == 1:
+            x, y = area.middle(found[0])
+            return replace(intent, dx=x, dy=y)
+        if not (known := await self.known_place(text)):
+            return None
+        thing, x, y = known
+        where = quick.exact(table, thing, x, y, self.ring.newest().height)
+        # A row of a list must be where Windows has it, too.
+        if where is None and table is not None and thing.kind in ("chat", "tab"):
+            return None
+        x, y = where or (x, y)
+        if thing.kind == "chat":
+            area.remember_chat(thing.name)
+        return instant.Intent("page", text=thing.name, dx=x, dy=y)
+
+    async def tab_chosen(self, name, limit=1.5) -> bool:
+        """Windows says that the tab with this name is the one in front."""
+        end = self.clock.now() + limit
+        while self.clock.now() < end and not self.stopping:
+            table = await self.names_now()
+            if any(el.get("selected") for el in area.tabs(table, name)):
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    async def close_tab(self, name) -> bool:
+        """"Close Facebook" while Facebook is a page: its tab, and only when
+        there is exactly one. False: nothing was closed."""
+        found = area.tabs(await self.names_now(1.5), name)
+        if len(found) != 1:
+            return False
+        if not found[0].get("selected"):
+            x, y = area.middle(found[0])
+            b = self.brain(model=NoModel())
+            await b.raw([f"click {x} {y}"])
+            if any(m.extra.get("error") for m in b.timings) or not await self.tab_chosen(name):
+                return False
+        b = self.brain(model=NoModel())
+        b.transcript.append(f"close {name}")
+        await b.raw(["press control+w"])
+        if not b.timings or any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in b.timings):
+            return False
+        end = self.clock.now() + 1.5
+        while self.clock.now() < end:
+            table = await self.names_now()
+            if table is not None and not area.tabs(table, name):
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    async def browser_first(self, b) -> bool:
+        """The browser in use comes to the front, when another app is there."""
+        front = self.state.get("frontmost_app")
+        if isinstance(front, str) and instant.is_browser(front):
+            return True
+        first = self.brain(model=NoModel())  # its own, or the next key waits for a window that is there
+        await first.raw(['open "browser"'])
+        if not first.timings or any(m.extra.get("error") for m in first.timings):
+            return False
+        # The app came back once the browser was in front: the next picture shows it.
+        done = self.clock.now()
+        await self.ring.wait_for(lambda f: f.t > done, 0.5)
+        return True
+
+    async def glide(self, b, intent, frame):
+        """Scrolls on, one small step after another, until the user says stop
+        or anything else, touches the mouse or keys (the bar sees that and
+        says stop), another window comes to the front, or nothing moves any
+        more. Returns why it ended: "stop", "end", "more", "window", "time" or
+        an error."""
+        b.elements = None  # a step presses nothing, so no names are read for it
+        front, way, pace = frame.meta.get("foreground"), intent.dy, intent.scale
+        began = moved = self.clock.now()
+        changes, said = self.ring.changes, [{"t": self.tasks.active().title[:120], "s": "now"}]
+        await self.emit("computer.label.updated", label="gliding")
+        while self.clock.now() - began < instant.GLIDE_MAX_S:
+            at = self.clock.now()
+            while self.early_phrases:
+                word = instant.glide_word(self.early_phrases[0])
+                if not word:
+                    return "more"
+                said.append({"t": self.early_phrases.pop(0)[:120], "s": "done"})
+                rows = json.dumps(said[-8:], ensure_ascii=False)
+                await self.emit("computer.label.updated", label="phrases " + rows)
+                if word == "stop":
+                    return "stop"
+                way = {"up": -1, "down": 1}.get(word, way)
+                pace = min(4.0, max(0.25, pace * {"slower": 0.6, "faster": 1.7}.get(word, 1.0)))
+            f = self.ring.newest() or frame
+            now = f.meta.get("foreground")
+            if front and now and now[0] != front[0]:
+                return "window"
+            if self.ring.changes != changes:
+                changes, moved = self.ring.changes, at
+            elif at - moved > 3.0:
+                return "end"
+            line = instant.plan(replace(intent, dy=way), f.width, f.height, self.pointer_px(f))
+            n = len(b.timings)
+            await b.raw(line)
+            errors = [e for m in b.timings[n:] if (e := m.extra.get("error"))]
+            if self.stopping or b.killswitch.stopped:
+                return "stop"
+            if errors and errors[0] != "stale_target":
+                return str(errors[0])
+            every = instant.GLIDE_PX * instant.GLIDE_SCREEN_S / f.height / pace
+            await asyncio.sleep(max(0.02, every - (self.clock.now() - at)))
+        return "time"
+
     async def page_opened(self, before) -> bool:
         end = self.clock.now() + 1.5
         while self.clock.now() < end:
@@ -1572,7 +1698,7 @@ class Session:
         status = "stopped"
         handed_over = False  # the planner writes the end of the log then
         try:
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.max_seconds + (instant.GLIDE_MAX_S if intent.kind == "glide" else 0)):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
@@ -1581,9 +1707,36 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                if intent.kind in ("tab", "page"):
+                    intent = await self.quick_place(t.title, intent)
+                    if intent is None or self.early_phrases:
+                        handed_over = True
+                        return await self.plan(self.brain(planning=True), t)
+                    frame = self.ring.newest() or frame
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
                 b.transcript.append(t.title)  # what the user said, for the gate
+                if intent.kind == "glide":
+                    try:
+                        why = await self.glide(b, intent, frame)
+                    finally:
+                        # The bar stops watching the mouse: what moves it next is SkyAgent.
+                        await self.emit("computer.label.updated", label="glide over")
+                    if self.telemetry:
+                        self.telemetry.event("check", text=f"slow scroll ended: {why}")
+                    if self.stopping:
+                        return
+                    if why == "more":
+                        # The bar runs what this task did not take as the next one,
+                        # so a quick command stays quick.
+                        self.early_phrases.clear()
+                    if why not in ("more", "stop", "end", "window", "time"):
+                        raise instant.InstantError(self.INSTANT_ERRORS.get(why.split(":")[0], why))
+                    status = "done"
+                    return await self.end_instant(t)
+                if intent.kind == "history" and not await self.browser_first(b):
+                    handed_over = True
+                    return await self.plan(self.brain(planning=True), t)
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
@@ -1591,6 +1744,10 @@ class Session:
                     intent.kind in ("open", "close") and self.follows_up and failed and not self.stopping
                     and str(failed[0].extra.get("error")).startswith(("open_not_found", "close_not_found"))
                 ):
+                    # Not an app, but a page that is open in the browser.
+                    if intent.kind == "close" and not self.early_phrases and await self.close_tab(intent.text):
+                        status = "done"
+                        return await self.end_instant(t)
                     # No such app or folder by that exact name: the planner looks for it.
                     handed_over = True
                     return await self.plan(self.brain(planning=True), t)
@@ -1600,8 +1757,8 @@ class Session:
                     b = self.brain(planning=True)
                     b.feedback.append(f"part 1 already ran: {'; '.join(lines)}. Go on with part 2.")
                     return await self.plan(b, t)
-                if intent.kind == "page":
-                    if not (ran and await self.page_opened(frame)):
+                if intent.kind in ("page", "tab"):
+                    if not (ran and await (self.tab_chosen(intent.text) if intent.kind == "tab" else self.page_opened(frame))):
                         if self.stopping:
                             return
                         handed_over = True
@@ -1665,6 +1822,9 @@ class Session:
         finally:
             if self.telemetry and not handed_over:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        await self.end_instant(t)
+
+    async def end_instant(self, t):
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()

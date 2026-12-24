@@ -72,7 +72,14 @@ flowchart LR
 
 Simple commands, such as "scroll down", run without the AI.
 
-### Web pages it already knows
+### It works where you are
+
+- **Your browser:** "open browser", its history and websites use the browser you have open, and "close Facebook" closes that tab, not the browser.
+- **Your chat:** "type" and "remove that message" are about the chat that is open, not another box on the page.
+- **Slow scrolling:** "scroll down" goes on slowly so you can read along. Say "slower", "faster" or "stop", or touch the mouse to stop it.
+- **Work for another AI:** when you ask it to hand something to Claude, ChatGPT or Gemini, it checks that the request was sent and moves on, unless a later step needs the answer.
+
+## Web pages it already knows
 
 Between tasks, SkyAgent compares a picture of the browser in front about twice a second, on your PC. When enough of the page is different and it has come to rest, the AI looks at one picture and notes what can be opened, and where. A page that looks as before is not sent again.
 

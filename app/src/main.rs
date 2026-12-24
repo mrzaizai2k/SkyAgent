@@ -45,6 +45,12 @@ fn in_front() -> bool {
 }
 
 /// The user's main mouse button is down.
+fn pointer() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
 fn button_down() -> bool {
     unsafe {
         let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
@@ -350,6 +356,8 @@ fn run_task(
     let mut held_since: Option<Instant> = None;
     // Said during the task and not in the brain's list yet.
     let mut sent: Vec<String> = Vec::new();
+    // A slow scroll goes on until the user touches the mouse or the keys.
+    let mut glide: Option<(Instant, u64, Option<(i32, i32)>)> = None;
     loop {
         c.poll_user()?;
         if c.stopped() {
@@ -380,6 +388,17 @@ fn run_task(
         }
         if held_since.take().is_some() || (in_front() && !typing_in_bar()) {
             let _ = yield_focus(hwnd);
+        }
+        if let Some((since, input, at)) = &mut glide {
+            let now = pointer();
+            if at.is_none() && since.elapsed() > D::from_millis(1500) {
+                *at = Some(now); // the first step put it there
+            }
+            let moved = at.is_some_and(|a| (now.0 - a.0).abs() + (now.1 - a.1).abs() > 40);
+            if moved || win::monitor::user_input_count() != *input {
+                glide = None;
+                c.add_text("stop scrolling")?;
+            }
         }
         let event = c.pump(D::from_millis(30))?;
         if c.stopped() {
@@ -437,6 +456,10 @@ fn run_task(
                 sent.retain(|text| !in_list(rows, text));
                 notify(format!("phrases|{rows}"))?
             }
+            Some(BrainEvent::Label(l)) if l.label == "gliding" => {
+                glide = Some((Instant::now(), win::monitor::user_input_count(), None));
+            }
+            Some(BrainEvent::Label(l)) if l.label == "glide over" => glide = None,
             Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Changing plan" | "Thinking harder") => {
                 notify(format!("note|{}…", l.label))?
             }

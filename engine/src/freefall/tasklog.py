@@ -115,6 +115,10 @@ class TaskLog:
             total = time.monotonic() - self._start
             parts = self._spent | {"the rest": max(0.0, total - sum(self._spent.values()))}
             self.line("TIME   " + ", ".join(f"{k} {v:.1f}s" for k, v in parts.items()))
+            # Opening an app or a page is up to the PC and the site, so speed is
+            # compared without it.
+            opening = self._spent.get("opening", 0.0)
+            self.line(f"WORK   {max(0.0, total - opening):.1f}s (opening {opening:.1f}s not counted, {total:.1f}s in all)")
             self.line(f"CHECKS {self._checks[0]} by the AI, {self._checks[1]} by Windows")
             self.line(f"END    {f['status']}: {f.get('error') or f.get('summary') or ''}")
         elif type_ in ("provider_error", "rejected", "turn_retry", "stream_diverged", "repeat_skipped", "done_check"):

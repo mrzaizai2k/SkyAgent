@@ -67,6 +67,53 @@ _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
 )
+# What people say before the request itself.
+_LEAD = re.compile(
+    r"^(?:(?:okay|ok|hey|yeah|yes|no|oh|please|now|just|great|cool|good|i mean|i want you to|"
+    r"(?:can|could|would|will) you|giúp tôi|hãy|được rồi|à|ờ|ừ)[\s,.!]+)+", re.I,
+)
+# "scroll down" goes on, slowly enough to read along, until the user stops it.
+_GLIDE = re.compile(
+    r"^(?:keep\s+(?:on\s+)?)?scroll(?:ing)?(?:\s+the\s+page)?(?:\s+(?P<way>up|down))?(?:\s+the\s+page)?"
+    r"(?:[\s,]+(?:but\s+|and\s+)?(?:do\s+it\s+)?(?P<how>slowly|slow|smoothly|gently|quickly|fast|faster|slower))*"
+    r"(?:[\s,]+so\s+(?:that\s+)?i\s+can\s+(?:read|see|follow)(?:\s+\w+)?)?$"
+    r"|^(?:cứ\s+|tiếp tục\s+)?(?:cuộn|lướt|kéo)(?:\s+trang)?(?:\s+(?P<way_vi>lên|xuống))(?:\s+(?P<how_vi>từ từ|chậm|nhanh)(?:\s+(?:thôi|lại|lên))?)?$",
+    re.I,
+)
+_SLOWER = re.compile(r"\b(?:slow(?:er|ly)?|slow down|too fast)\b|chậm|từ từ|nhanh quá", re.I)
+_FASTER = re.compile(r"\b(?:fast(?:er)?|speed up|quick(?:er|ly)?|too slow)\b|nhanh|chậm quá", re.I)
+_HALT = re.compile(
+    r"^(?:stop|pause|enough|that'?s enough|hold on|wait|stop it|dừng|dừng lại|thôi|đủ rồi|ngừng)(?:\s+(?:scrolling|the scroll|here|there|now|cuộn|lại|đi|nhé))*$",
+    re.I,
+)
+_HISTORY = re.compile(
+    r"^(?:open|show(?:\s+me)?|check|see|view|look\s+at|go\s+to|mở|xem|vào)\s+(?:up\s+|for\s+)?(?:the\s+|my\s+)?"
+    r"(?:(?P<named>(?:browser|browsing|web)(?:'s)?\s+history|history\s+(?:of\s+(?:the\s+|my\s+)?)?browser|lịch sử\s+(?:của\s+)?(?:trình duyệt|duyệt web|web))"
+    r"|history|lịch sử)$",
+    re.I,
+)
+
+
+def glide_word(text: str) -> str:
+    """What a sentence said during a slow scroll asks of it: stop, slower,
+    faster, up, down, or "" when it is about something else."""
+    s = " ".join(text.split()).strip(" .!,")
+    if _HALT.match(s) or _HALT.match(_LEAD.sub("", s)):
+        return "stop"
+    s = _LEAD.sub("", s)
+    way = _GLIDE.match(s)
+    if way is None and len(s.split()) > 5:
+        return ""
+    slower = "chậm quá" not in s.lower() and "too slow" not in s.lower() and _SLOWER.search(s)
+    if slower:
+        return "slower"
+    if _FASTER.search(s):
+        return "faster"
+    if way is not None:
+        return "up" if (way["way"] or way["way_vi"] or "").lower() in ("up", "lên") else "down"
+    return ""
+
+
 _NUM = {"a": 1, "one": 1, "1": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _PAGE_SCROLL = re.compile(
     r"^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?"
@@ -309,6 +356,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    glide: bool = False,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -328,6 +376,15 @@ def match(
         request = request[: please.start()].rstrip().removesuffix(",")
     if platform == "windows" and (found := _windows_open(request)) is not None:
         return found
+    if glide:  # SkyAgent's own bar
+        plain = _LEAD.sub("", unicodedata.normalize("NFC", request)).strip(" .!,?")
+        if m := _GLIDE.match(plain):
+            how = (m["how"] or m["how_vi"] or "").lower()
+            way = (m["way"] or m["way_vi"] or "down").lower()
+            pace = 0.6 if how == "slower" else 1.8 if how in ("quickly", "fast", "faster", "nhanh") else 1.0
+            return Intent("glide", dy=-1 if way in ("up", "lên") else 1, scale=pace)
+        if (m := _HISTORY.match(plain)) and (m["named"] or is_browser(app)):
+            return Intent("history")
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -497,6 +554,11 @@ def match(
     return None
 
 
+GLIDE_PX = 40  # one line of the wheel: the smallest step
+GLIDE_SCREEN_S = 12.0  # a screen of text goes by in this time
+GLIDE_MAX_S = 180.0
+
+
 def _scaled(v: int, k: float) -> int:
     """`v` times `k`, at least one 40 px line, same direction."""
     if not v:
@@ -537,7 +599,11 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["open " + quote(intent.text)]
     if k == "close":
         return ["close " + quote(intent.text)]
-    if k == "page":  # a known place on the page (server/quick.py)
+    if k == "history":
+        return ["press control+h"]
+    if k == "glide":
+        return [f"scroll {x} {y} 0 {GLIDE_PX * intent.dy}"]
+    if k in ("page", "tab"):  # a known place on the page (server/quick.py)
         return [f"click {intent.dx} {intent.dy}"]
     if k == "click":
         if pointer is None:

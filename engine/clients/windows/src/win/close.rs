@@ -13,7 +13,7 @@ use super::open;
 const CLOSING: Duration = Duration::from_millis(2500);
 
 pub fn close(name: &str) -> Result<&'static str, String> {
-    let name = name.to_string();
+    let name = if open::means_browser(name) { open::browser_name().ok_or("close_not_open")? } else { name }.to_string();
     open::on_shell_thread(move || {
         let app = open::app_to_close(&name).map_err(|e| format!("close: app list: {e}"))?;
         let open_now = || match &app {

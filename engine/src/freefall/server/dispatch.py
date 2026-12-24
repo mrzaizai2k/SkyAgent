@@ -19,15 +19,16 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import NOTHING_DONE, STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, element_name, parse_line, quote
-from ..elements import _clean_text
+from ..elements import TEXT_FIELDS, _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, Verdict
 from ..safety.judge import ALWAYS_ASK, DELETES, judge
 from ..tasks.routines import Recording
 from ..tasklog import TaskLog
-from . import fastcheck
-from .steer import STEER_VERBS, Steering, message_box
+from ..instant import is_browser
+from . import area, fastcheck
+from .steer import STEER_VERBS, Steering, is_message_box, message_box
 
 
 def target(cmd, frame):
@@ -714,6 +715,26 @@ class SessionBrain(Steering, Brain):
         name = self.executor.s.state.get("frontmost_app")
         return name if isinstance(name, str) else None
 
+    async def _request(self, turn, frame, table, feedback, hints):
+        """Every plan is told where the user is now. Private: a chat's name."""
+        if self.steering and (here := area.hint(table, is_message_box)):
+            hints = [*hints, here]
+            self.private_hints.append(here)
+        return await super()._request(turn, frame, table, feedback, hints)
+
+    def wrong_place(self, instruction, x, y):
+        """Something "in the Tào Lao chat" is not on a post beside it."""
+        chat = area.last_chat()
+        if not self.steering or not area.about_chat(instruction, chat):
+            return ""
+        place = area.chat_area(self.elements.latest if self.elements else None, is_message_box)
+        if place is None or area.inside({"x": x, "y": y, "w": 0, "h": 0}, place):
+            return ""
+        return (
+            f"The click was not made: {x} {y} is outside the open chat {chat!r}. "
+            f"That chat is between {place[0]} {place[1]} and {place[2]} {place[3]}: move the pointer over the message and use click X Y inside it."
+        )
+
     def notes_app(self):
         """The target app when the session has one (input goes only there),
         else the app the client reports in front."""
@@ -915,6 +936,18 @@ class SessionBrain(Steering, Brain):
     async def _dispatch_line(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb in STEER_VERBS and not self.refuses(cmd):
             return await self.steer(cmd, timing, frame, assessment)
+        if cmd.verb == "done" and self.steering and self.handed_to and self.handed_to.casefold() in cmd.args["text"].casefold():
+            cmd.args["text"] = f"Handed to {self.handed_to}. Its answer will be in its own window."
+        if (
+            cmd.verb == "close" and self.steering and (is_browser(cmd.args["text"]) or area.names_browser(cmd.args["text"]))
+            and not area.may_close_browser(self.gate.said(), cmd.args["text"])
+        ):
+            if assessment is not None:
+                assessment.cancel()
+            return await self.new_plan(
+                cmd, timing, f"{cmd.raw} would close every page in the browser, and the user did not ask for that. A site "
+                "or a page is a tab: tap its tab, then press ctrl+w"
+            )
         if cmd.verb == "done" and self.done_too_early():
             self._not_run(cmd)
             if assessment:
@@ -948,6 +981,18 @@ class SessionBrain(Steering, Brain):
                 self._not_run(cmd)
                 return
             cmd = replacing
+        elif (
+            self.steering and cmd.verb == "el_type" and cmd.args["element"]["role"] in TEXT_FIELDS
+            and is_message_box(element_name(cmd.args["element"]))
+        ):
+            # Focused by name, some chats lose the text: a real click first.
+            await self._click_on(cmd.args["element"], cmd, timing, into_box=True)
+            if self._stopping() or self._refused_turn:
+                self._not_run(cmd)
+                return
+            f = self.ring.newest()
+            plain = parse_line(f"type {quote(cmd.args['text'])}", width=f.width, height=f.height, index=cmd.index)
+            cmd = plain if isinstance(plain, Command) else cmd
         elif cmd.verb == "type" and self.steering and cmd.args.get("el") is None:
             await self._into_message_box(cmd, timing)
             if self._stopping() or self._refused_turn:
@@ -998,9 +1043,12 @@ class SessionBrain(Steering, Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        began = self.clock.now()
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
+            if cmd.verb == "open":
+                self._log("spent", part="opening", s=self.clock.now() - began)
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
                 # declined, stale target, repeat guard, stopped): the client

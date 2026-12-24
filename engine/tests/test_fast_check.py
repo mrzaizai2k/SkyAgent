@@ -32,7 +32,7 @@ def ran(monkeypatch, after, seen=("no", "the chat list")):
 
 def test_a_new_message_box_shows_the_chat_opened(monkeypatch, fast):
     done, _ = ran(monkeypatch, [("field", "Viết cho Tào Lao")])
-    assert done == [TAP, 'type "hi"']
+    assert [d for d in done if not d.startswith("click")] == [TAP, 'type "hi"']  # its own box is clicked first
 
 
 def test_a_new_close_button_shows_it_too(monkeypatch, fast):
@@ -55,7 +55,7 @@ def test_anything_else_is_left_to_the_model(monkeypatch, fast, after):
 def test_a_chat_that_was_open_already_is_open(monkeypatch, fast):
     start = [*LIST, ("field", "Viết cho Tào Lao")]
     _, pc, _ = scenario(monkeypatch, LINES, {TAP: [*start, ("text", "x")]}, start=start)
-    assert pc.ran == [TAP, 'type "hi"']
+    assert [d for d in pc.ran if not d.startswith("click")] == [TAP, 'type "hi"']
 
 
 def test_with_two_chats_open_the_model_looks(monkeypatch, fast):
