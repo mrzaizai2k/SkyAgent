@@ -164,6 +164,7 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    picture_only: bool,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -208,6 +209,7 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            picture_only: false,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -372,6 +374,13 @@ impl<T: Transport> Client<T> {
             self.capture.enabled = true;
             self.b.capture.enable_repeats();
         }
+    }
+
+    /// One picture for the brain without the names on the screen: enough to
+    /// see whether the page changed, and much cheaper.
+    pub fn capture_now(&mut self) -> Result<bool, String> {
+        self.picture_only = true;
+        self.capture_once()
     }
 
     pub fn tick_capture(&mut self) -> Result<(), String> {
@@ -552,6 +561,9 @@ impl<T: Transport> Client<T> {
                 region: plan.region,
                 frame: size,
             };
+            if self.picture_only {
+                return Ok(true);
+            }
             if self.capture.enabled {
                 return self.observe_front(front, mapping, changed).map(|_| true);
             }

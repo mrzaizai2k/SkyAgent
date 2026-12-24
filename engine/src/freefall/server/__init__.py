@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from . import pages
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -104,6 +105,7 @@ class Hub:
         # starting block is per process, so a task id from before a brain
         # restart cannot name a task of the new process either (public #1159).
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
+        self.pages = pages.Pages()  # what is known about web pages, for every session
         self._nonces = set()  # owner nonces already used: a proof is good once
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
 
@@ -133,6 +135,7 @@ class Hub:
             await ws.close(1008, "expected /v1/session")
             return
         s = Session(self.cfg, ws, task_ids=self.task_ids, provider_warmed=self.provider_warmed)
+        s.pages = self.pages
         try:
             async with asyncio.timeout(10):
                 raw = await ws.recv()

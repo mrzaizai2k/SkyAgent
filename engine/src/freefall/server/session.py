@@ -18,6 +18,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from . import pages as page_memory, quick
 from .. import learned
 from ..app_notes import AppNotes
 from ..audio import local_speech
@@ -335,6 +336,8 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.pages = None  # what is known about web pages (pages.py), set by the hub
+        self.watching = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -531,6 +534,11 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
+        if data.get("client") == page_memory.WATCHER:
+            # Between tasks: it only sends pictures of the browser.
+            if self.screen_drive and self.pages is not None and page_memory.on():
+                self.watching = asyncio.create_task(self.pages.follow(self))
+            return
         warmed = self.provider_warmed and not self.cfg.provider.startswith("claude-code:")
         if not warmed and self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
@@ -1201,6 +1209,13 @@ class Session:
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
                 raise ValueError("share the routine's target app in an acting mode or dry-run")
+        # A thing on a web page that is known already: clicked at once.
+        if user and not self.maybe and routine is None and key is None and provider is None and self.screen_drive:
+            if self.pages is not None and page_memory.on():
+                found = await asyncio.to_thread(quick.answer, self.pages, text, self.ring.newest())
+                if found:
+                    thing, x, y = found
+                    return self.start_instant(text, instant.Intent("page", text=thing.name, dx=x, dy=y), mode, decider, user=user)
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
@@ -1567,6 +1582,18 @@ class Session:
                     b = self.brain(planning=True)
                     b.feedback.append(f"part 1 already ran: {'; '.join(lines)}. Go on with part 2.")
                     return await self.plan(b, t)
+                if intent.kind == "page":
+                    if not ran or not await b.screen_moved():
+                        if self.stopping:
+                            return
+                        handed_over = True
+                        b = self.brain(planning=True)
+                        b.feedback.append(
+                            f"A quick click on {intent.text[:60]!r} at {intent.dx},{intent.dy} was tried first and showed no effect. "
+                            "Look at the screenshot and do the task."
+                        )
+                        return await self.plan(b, t)
+                    await self.publish_tasks()
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
@@ -1917,6 +1944,8 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            if self.watching:
+                self.watching.cancel()
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):

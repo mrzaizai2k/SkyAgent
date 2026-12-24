@@ -537,6 +537,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["open " + quote(intent.text)]
     if k == "close":
         return ["close " + quote(intent.text)]
+    if k == "page":  # a known place on the page (server/quick.py)
+        return [f"click {intent.dx} {intent.dy}"]
     if k == "click":
         if pointer is None:
             raise InstantError(
