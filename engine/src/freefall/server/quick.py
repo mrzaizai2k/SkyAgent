@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import re
 
-from .pages import CHANGED, Look, Page, Pages, Thing
+from ..commands import element_name
+from .pages import Look, Pages, Thing
 from .steer import _plain
 
 LOOSE = 0.6  # a name may be used on a page that scrolled: its own place is compared as well
@@ -43,6 +44,12 @@ _CHAT_END = re.compile(r"^(?:the\s+)?(.+?)\s+(?:group\s+)?(?:chat|conversation)$
 _TAB_END = re.compile(r"^(?:the\s+)?(.+?)\s+tab$|^tab\s+(.+)$", re.I)
 
 
+def by_order(text: str) -> bool:
+    """\"open the second chat\": never the name of an app."""
+    m = _VERB.match(_FILLER.sub("", " ".join(text.split()).strip(" .!")).strip(" .!"))
+    return bool(m and (_ORDER_EN.match(m[1]) or _ORDER_VI.match(m[1])))
+
+
 def _one(things: list[Thing], said: str) -> Thing | None:
     """The only thing called that. Its own name counts before other words for it."""
     want = _plain(said)
@@ -55,14 +62,14 @@ def _one(things: list[Thing], said: str) -> Thing | None:
     return None
 
 
-def choose(text: str, things: list[Thing]) -> tuple[Thing | None, bool]:
-    """(the thing meant, whether its order on the page mattered)."""
+def choose(text: str, things: list[Thing]) -> tuple[Thing | None, list[Thing]]:
+    """(the thing meant, the rows its place in the order depends on)."""
     said = " ".join(text.split()).strip(" .!")
     while (shorter := _FILLER.sub("", said).strip(" .!")) != said:
         said = shorter
     m = _VERB.match(said)
     if not m or len(said) > 80 or _MANY.search(said):
-        return None, False
+        return None, []
     what = m[1]
     order = _ORDER_EN.match(what)
     n, kind = (order[1], order[2]) if order else (None, None)
@@ -72,20 +79,38 @@ def choose(text: str, things: list[Thing]) -> tuple[Thing | None, bool]:
         kind = _KINDS[kind.lower()]
         rows = sorted((t for t in things if t.kind == kind), key=lambda t: t.x if kind == "tab" else t.y)
         i = _NTH[n.lower()]
-        return (rows[i] if rows and i < len(rows) else None), True
+        if not rows or i >= len(rows):
+            return None, []
+        return rows[i], rows if i < 0 else rows[:i]
     if _RISKY.search(what):
-        return None, False
+        return None, []
     chats, tabs = [t for t in things if t.kind == "chat"], [t for t in things if t.kind == "tab"]
     if c := (_CHAT.match(what) or _CHAT_END.match(what)):
-        return _one(chats, c[1]), False
+        return _one(chats, c[1]), []
     if c := _TAB_END.match(what):
-        return _one(tabs, c[1] or c[2]), False
+        return _one(tabs, c[1] or c[2]), []
     if re.match(r"(?:switch|change|go|chuyển)", said, re.I) and (t := _one(tabs, what)):
-        return t, False
+        return t, []
     found = _one([t for t in things if t.kind != "field"], re.sub(r"^(?:the|my)\s+", "", what, flags=re.I))
     if found is not None and _RISKY.search(" ".join((found.name, *found.words))):
-        return None, False
-    return found, False
+        return None, []
+    return found, []
+
+
+def exact(table, thing: Thing, x: int, y: int, height: int) -> tuple[int, int] | None:
+    """The middle of what Windows itself names so, on the same line of the
+    page. None: Windows has no such name, or has it only somewhere else."""
+    want = " ".join(_plain(thing.name))
+    near = [
+        el for el in (table.elements.values() if table else ())
+        if el["role"] not in ("window", "document") and el["h"] < height * 0.25
+        and re.search(rf"(?<!\w){re.escape(want)}(?!\w)", " ".join(_plain(element_name(el))))
+        and el["y"] - 12 <= y <= el["y"] + el["h"] + 12
+    ]
+    if not want or not near:
+        return None
+    el = min(near, key=lambda el: (abs(el["x"] + el["w"] // 2 - x), el["w"] * el["h"]))
+    return el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
 
 
 def answer(pages: Pages, text: str, frame) -> tuple[Thing, int, int] | None:
@@ -95,12 +120,11 @@ def answer(pages: Pages, text: str, frame) -> tuple[Thing, int, int] | None:
     now = Look.of(frame)
     if now is None:
         return None
-    page: Page | None
-    page, s = pages.find(now, limit=LOOSE)
-    if page is None:
-        return None
-    thing, by_order = choose(text, page.things)
-    if thing is None or (by_order and s >= CHANGED) or not page.look.still_there(now, thing.x, thing.y):
-        return None
     left, top, right, bottom = now.box
-    return thing, round(left + thing.x * (right - left)), round(top + thing.y * (bottom - top))
+    # A tab opened a moment ago may be known from another page only.
+    for page in pages.like(now, LOOSE):
+        thing, before = choose(text, page.things)
+        # "The second chat": the rows above it have to be the same as well.
+        if thing is not None and all(page.look.still_there(now, t.x, t.y) for t in (thing, *before)):
+            return thing, round(left + thing.x * (right - left)), round(top + thing.y * (bottom - top))
+    return None

@@ -27,10 +27,11 @@ from PIL import Image, ImageChops, ImageStat
 
 from ..providers.base import Frame, Message
 
-WATCHER = "skyagent-watch"  # the app's name for the connection that only watches
+WATCHER = "/watch"  # how the client name of the connection that only watches ends
 CELLS = (64, 36)
 SHADE = 10  # of 255: a cell this much lighter or darker has changed
 CHANGED = 0.12  # this share of the page is different: look again
+OPENED = 0.02  # after a click: this much changed, or the planner looks
 TICK_S = 0.25
 REST_S = 0.8
 GAP_S = 3.0  # between two looks
@@ -134,10 +135,16 @@ def share(changed: bytes, moving: frozenset = frozenset()) -> float:
     return sum(kept) / len(kept) if kept else 0.0
 
 
+def moved(before, after) -> bool:
+    """A click opened something: more changed than a button lighting up."""
+    a, b = Look.of(before), Look.of(after)
+    return a is not None and b is not None and (not a.same_place(b) or share(a.changed(b)) >= OPENED)
+
+
 def parse(text: str, width: int, height: int) -> list[Thing]:
     out = []
     for line in text.splitlines():
-        parts = [p.strip() for p in line.split(" | ")]
+        parts = [p.strip() for p in line.replace("\\|", "/").split(" | ")]
         if len(parts) < 4 or parts[0].lower() not in KINDS or not parts[1]:
             continue
         try:
@@ -174,6 +181,11 @@ class Pages:
             return None, 1.0
         self.pages.move_to_end(best)
         return self.pages[best], least
+
+    def like(self, look: Look, limit: float) -> list[Page]:
+        """Pages that look like this one, the most alike first."""
+        same = [(share(p.look.changed(look)), -n, p) for n, p in self.pages.items() if p.look.same_place(look)]
+        return [p for s, _, p in sorted(same, key=lambda v: v[:2]) if s < limit]
 
     def keep(self, page: Page) -> None:
         self.count += 1
@@ -260,12 +272,12 @@ class Pages:
 
 
 async def ask_model(picture: Frame, cfg) -> str:
-    """The small model of the brain picked in the tray menu: no other company
-    gets the picture."""
+    """The brain picked in the tray menu: no other company gets the picture.
+    Claude's planner model itself: the smaller one (haiku) reads the names well
+    but was up to 300 pixels off when it said where a chat is."""
     from ..providers import get_provider
 
-    small = "claude-code:haiku" if cfg.provider.startswith("claude-code:") else os.environ.get("SKYAGENT_LEARNER", "")
-    provider = get_provider(small or cfg.provider, cfg)
+    provider = get_provider(cfg.provider, cfg)
     provider.answer_only = True
     if hasattr(provider, "turn_timeout_s"):
         provider.turn_timeout_s = 40.0

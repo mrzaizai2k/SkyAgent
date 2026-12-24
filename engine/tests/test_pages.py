@@ -69,9 +69,11 @@ def test_clicks_only_what_still_looks_the_same():
     assert quick.answer(pages, "open the second chat", frame(("Tào Lao", "Mai", "Nam"))) is None
     # Another window size: nothing is known about it.
     assert quick.answer(pages, "open the second chat", frame(front=(1, [0, 0, W - 200, H]))) is None
-    # Much of the page changed: the name is fine, the order is not certain.
+    # Another chat opened on the right: the list on the left is the same.
     big = (640, 60, 1279, 600)
-    assert quick.answer(pages, "open chat tao lao", frame(extra=big)) and quick.answer(pages, "open the second chat", frame(extra=big)) is None
+    assert quick.answer(pages, "open chat tao lao", frame(extra=big)) and quick.answer(pages, "open the second chat", frame(extra=big))
+    # The first row is another one now: which is the second is not certain.
+    assert quick.answer(pages, "open the second chat", frame(("Zoe", "Tào Lao", "Nam"))) is None
 
 
 def test_lines_from_the_ai():
@@ -120,3 +122,30 @@ def test_a_playing_video_is_not_a_new_page():
     history = [(0, bytes([1, 0, 0])), *((i, bytes([1, 0, 0])) for i in range(1, 6))]
     moving = Pages.moving(history)
     assert moving == {0} and P.share(bytes([1, 0, 1]), moving) == 0.5
+
+
+def test_windows_says_where_exactly():
+    def table(*els):
+        return SimpleNamespace(elements=dict(enumerate({"role": r, "title": n, "x": x, "y": y, "w": w, "h": h} for r, n, x, y, w, h in els)))
+
+    t = table(("link", "Tào Lao Bạn đã xóa một tin nhắn", 10, 150, 280, 40), ("button", "Tào Lao", 900, 20, 100, 30), ("link", "Mai", 10, 100, 280, 40))
+    # The AI was far off sideways, on the right line: Windows has the middle of the row.
+    assert quick.exact(t, CHATS[1], 416, 166, H) == (150, 170)
+    assert quick.exact(t, CHATS[1], 60, 400, H) is None and quick.exact(None, CHATS[1], 60, 166, H) is None
+
+
+def test_done_only_when_something_opened():
+    assert not P.moved(frame(), frame()) and not P.moved(frame(), frame(extra=(600, 300, 660, 320)))
+    assert P.moved(frame(), frame(extra=(400, 60, 1000, 600)))
+
+
+def test_an_order_is_never_an_app_name():
+    assert quick.by_order("Open the first chat.") and quick.by_order("mở chat thứ hai")
+    assert not quick.by_order("open Zalo") and not quick.by_order("open chat")
+
+
+def test_a_new_tab_is_found_from_another_page():
+    pages = Pages()
+    pages.keep(Page(Look.of(frame(extra=(640, 60, 1279, 600))), [thing("tab", "Tào Lao", 60, 166)]))
+    pages.keep(Page(Look.of(frame()), [CHATS[0]]))  # more alike, and does not know it
+    assert quick.answer(pages, "change to tao lao", frame())[1:] == (60, 166)

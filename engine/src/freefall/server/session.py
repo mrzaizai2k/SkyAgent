@@ -534,10 +534,11 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
-        if data.get("client") == page_memory.WATCHER:
+        if str(data.get("client")).endswith(page_memory.WATCHER):
             # Between tasks: it only sends pictures of the browser.
             if self.screen_drive and self.pages is not None and page_memory.on():
                 self.watching = asyncio.create_task(self.pages.follow(self))
+                page_memory.note("watching the browser")
             return
         warmed = self.provider_warmed and not self.cfg.provider.startswith("claude-code:")
         if not warmed and self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
@@ -1215,11 +1216,19 @@ class Session:
                 found = await asyncio.to_thread(quick.answer, self.pages, text, self.ring.newest())
                 if found:
                     thing, x, y = found
+                    f = self.ring.newest()
+                    table = await self.elements.wait_for(f.seq, f.width, f.height, 0.6)
+                    where = quick.exact(table, thing, x, y, f.height)
+                    # A row of a list must be where Windows has it, too.
+                    if where is None and table is not None and thing.kind in ("chat", "tab"):
+                        found = None
+                    x, y = where or (x, y)
+                if found:
                     return self.start_instant(text, instant.Intent("page", text=thing.name, dx=x, dy=y), mode, decider, user=user)
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if routine is None and key is None and provider is None and not quick.by_order(text):
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1547,6 +1556,15 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    async def page_opened(self, before) -> bool:
+        end = self.clock.now() + 1.5
+        while self.clock.now() < end:
+            if (f := self.ring.newest()) is not None and f.jpeg is not before.jpeg:
+                if await asyncio.to_thread(page_memory.moved, before, f):
+                    return True
+            await asyncio.sleep(0.05)
+        return False
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
@@ -1583,7 +1601,7 @@ class Session:
                     b.feedback.append(f"part 1 already ran: {'; '.join(lines)}. Go on with part 2.")
                     return await self.plan(b, t)
                 if intent.kind == "page":
-                    if not ran or not await b.screen_moved():
+                    if not (ran and await self.page_opened(frame)):
                         if self.stopping:
                             return
                         handed_over = True

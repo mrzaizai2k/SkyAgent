@@ -72,6 +72,14 @@ flowchart LR
 
 Simple commands, such as "scroll down", run without the AI.
 
+### Web pages it already knows
+
+Between tasks, SkyAgent compares a picture of the browser in front about twice a second, on your PC. When enough of the page is different and it has come to rest, the AI looks at one picture and notes what can be opened, and where. A page that looks as before is not sent again.
+
+"Open the second chat" or "change to Facebook" is then one click, without waiting for the AI, usually in under a second. SkyAgent clicks only if that place still looks the same; otherwise the AI plans the step as usual. Sending, deleting and paying always go to the AI.
+
+At most 60 looks an hour. `SKYAGENT_PAGES=0` in `test.env` turns this off, `SKYAGENT_PAGES_LOOKS` changes the limit.
+
 ## Set it up
 
 ### What you need
@@ -188,6 +196,7 @@ You can also make a file called `test.env` in the brain's folder, then restart S
 
 - **Screen pictures** go to the AI you picked, Anthropic or OpenAI, while a task runs. They show your whole screen.
 - **Speech** goes to Google Gemini while the microphone is on.
+- **Between tasks**, the AI also gets a picture of the browser window in front when its page has changed, on every website, bank and mail included. InPrivate and incognito windows are left out. What it notes is kept in memory only, until SkyAgent closes.
 - **Any unclear sentence** the microphone hears can start a task, so a picture may be sent then too. Turn the microphone off when you don't need it.
 - Dexter and OCR run on your own PC.
 

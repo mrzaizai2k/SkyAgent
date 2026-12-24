@@ -5,7 +5,6 @@
 //! windows are never shown. This connection never starts a task.
 use crate::*;
 
-const WATCHER: &str = "skyagent-watch"; // the same name as in pages.py
 const EVERY: D = D::from_millis(500);
 const BROWSERS: [&str; 6] = ["msedge.exe", "chrome.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe"];
 const PRIVATE: [&str; 5] = ["inprivate", "incognito", "private browsing", "ẩn danh", "riêng tư"];
@@ -22,7 +21,7 @@ fn browser_in_front() -> bool {
 }
 
 fn connect(app: &tauri::AppHandle) -> R<Client<WsTransport>> {
-    let mut cfg = ClientConfig::new(WATCHER);
+    let mut cfg = ClientConfig::new(&format!("{}/watch", freefall_windows::CLIENT_NAME)) /* the ending pages.py knows */;
     cfg.drive_consent = true;
     cfg.mode = Mode::Drive;
     cfg.owner_token = Some(app.state::<Services>().token()?);
@@ -54,7 +53,7 @@ pub fn start(app: tauri::AppHandle) {
             }
             let Some(c) = client.as_mut() else {
                 if browser_in_front() {
-                    client = connect(&app).ok();
+                    client = connect(&app).map_err(|e| keep_line(&format!("watching: {e}"))).ok();
                     if client.is_none() {
                         wait = D::from_secs(5); // the brain is still starting
                     }
