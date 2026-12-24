@@ -216,3 +216,7 @@ After changing the brain, run `app\install-brain.ps1` again and restart SkyAgent
 
 - The engine is a modified copy of [Freefall](https://github.com/walidboulanouar/freefall) (MIT). See [NOTICE.md](NOTICE.md).
 - [Dexter](https://github.com/Steelman-Labs/dexter) (Apache 2.0) finds things on the screen. It is downloaded separately.
+
+## License
+
+SkyAgent is under the [MIT License](LICENSE). The engine keeps Freefall's own MIT license and copyright, in [engine/LICENSE](engine/LICENSE).
