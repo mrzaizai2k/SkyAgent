@@ -1,5 +1,16 @@
 # SkyAgent
 
+[![Release](https://img.shields.io/github/v/release/mrzaizai2k/SkyAgent?cacheSeconds=300)](https://github.com/mrzaizai2k/SkyAgent/releases)
+![Code size](https://img.shields.io/github/languages/code-size/mrzaizai2k/SkyAgent)
+![Last commit](https://img.shields.io/github/last-commit/mrzaizai2k/SkyAgent)
+[![License](https://img.shields.io/github/license/mrzaizai2k/SkyAgent)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows%2011-blue)
+
+<p align="center">
+  <img src="app/icons/icon.png" alt="SkyAgent icon" width="64">
+</p>
+
 Tell your Windows PC what to do, by voice or by typing. SkyAgent looks at your screen, plans the steps with Claude or ChatGPT, and moves the mouse and keyboard for you.
 
 > "Open YouTube and find lofi music"
