@@ -142,7 +142,7 @@ fn full_control(hwnd: isize) -> R<bool> {
         pszWindowTitle: windows_sys::w!("SkyAgent"),
         pszMainInstruction: windows_sys::w!("Let SkyAgent control this PC?"),
         pszContent: windows_sys::w!(
-            "Tasks will use your mouse and keyboard and start as soon as you press Enter. While a task runs, pictures of your whole screen go to ChatGPT.\n\nRisky steps such as sending, deleting or paying still ask first. You can turn this off from the SkyAgent icon near the clock."
+            "Tasks will use your mouse and keyboard and start as soon as you press Enter. While a task runs, pictures of your whole screen go to the AI you picked, Claude or ChatGPT.\n\nSkyAgent can send messages and delete things without asking. It asks before steps it recognises as paying, uninstalling or using passwords, but can miss some.\n\nYou can turn this off from the SkyAgent icon near the clock."
         ),
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         nDefaultButton: IDCANCEL,

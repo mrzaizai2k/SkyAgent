@@ -167,7 +167,7 @@ You can also make a file called `test.env` in the brain's folder, then restart S
 
 ## Safety and privacy
 
-**By default, SkyAgent sends messages and deletes things without asking you first.** The extra AI safety check is off in this version, to save time. The question shown at your first task still says that sending and deleting ask first, which is out of date.
+**By default, SkyAgent sends messages and deletes things without asking you first.** The extra AI safety check is off in this version, to save time.
 
 - It still asks before steps it recognises as paying, uninstalling, resetting or using passwords. It can miss some.
 - For a safer setup, use `SKYAGENT_SAFETY=1` (see [Settings](#settings)).
